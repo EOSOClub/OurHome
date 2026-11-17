@@ -18,9 +18,18 @@ import {
   Receipt,
   Repeat,
   Trash2,
+  UserCog,
+  UserMinus,
+  UserPlus,
 } from 'lucide-react';
 import type { BillDTO, MemberDTO } from '@/lib/types';
-import { canModify, type PageAccess } from '@/lib/permissions';
+import {
+  canAssignBills,
+  canClaimBills,
+  canModify,
+  hasAnyAccess,
+  type PageAccess,
+} from '@/lib/permissions';
 import { BILL_STATUS_LABELS, type BillKind, type BillStatus } from '@/lib/enums';
 import {
   dateKey,
@@ -153,6 +162,7 @@ export function BillsView({
   members,
   access,
   userId,
+  role,
   paidThisMonth,
 }: {
   initialBills: BillDTO[];
@@ -160,8 +170,12 @@ export function BillsView({
   /** The viewer's Bills access (Members → Permissions). */
   access: PageAccess;
   userId: string;
+  /** The viewer's role: adults and up claim bills, the head assigns them. */
+  role: string;
   paidThisMonth: number;
 }) {
+  // The rest of what a bill row needs to show its buttons.
+  const viewer: Viewer = { access, userId, role, members };
   const timeZone = useHouseholdZone();
   const queryClient = useQueryClient();
   const [editing, setEditing] = useState<'new' | null>(null);
@@ -310,13 +324,13 @@ export function BillsView({
             <>
               {shownOverdue.length > 0 ? (
                 <Section title="Overdue" count={shownOverdue.length}>
-                  <BillList bills={shownOverdue} access={access} userId={userId} />
+                  <BillList bills={shownOverdue} viewer={viewer} />
                 </Section>
               ) : null}
 
               <Section title="Upcoming" count={shownUpcoming.length}>
                 {shownUpcoming.length > 0 ? (
-                  <BillList bills={shownUpcoming} access={access} userId={userId} />
+                  <BillList bills={shownUpcoming} viewer={viewer} />
                 ) : (
                   <p className="px-1 text-sm text-muted-foreground">
                     Nothing due - you&apos;re all caught up.
@@ -343,8 +357,7 @@ export function BillsView({
                         bills={
                           showAllPaid ? shownPaid : shownPaid.slice(0, PAID_PREVIEW)
                         }
-                        access={access}
-                        userId={userId}
+                        viewer={viewer}
                       />
                       {!showAllPaid && shownPaid.length > PAID_PREVIEW ? (
                         <Button
@@ -395,40 +408,40 @@ function Section({
   );
 }
 
-function BillList({
-  bills,
-  access,
-  userId,
-}: {
-  bills: BillDTO[];
+/** Who is looking at the list: what their bill rows let them do. */
+type Viewer = {
   access: PageAccess;
   userId: string;
-}) {
+  role: string;
+  members: MemberDTO[];
+};
+
+function BillList({ bills, viewer }: { bills: BillDTO[]; viewer: Viewer }) {
   return (
     <ul className="space-y-2">
       {bills.map((bill) => (
-        <BillRow key={bill.id} bill={bill} access={access} userId={userId} />
+        <BillRow key={bill.id} bill={bill} viewer={viewer} />
       ))}
     </ul>
   );
 }
 
-function BillRow({
-  bill,
-  access,
-  userId,
-}: {
-  bill: BillDTO;
-  access: PageAccess;
-  userId: string;
-}) {
+function BillRow({ bill, viewer }: { bill: BillDTO; viewer: Viewer }) {
+  const { access, userId, role, members } = viewer;
   const timeZone = useHouseholdZone();
   const router = useRouter();
   // Paying and duplicating add records (Add); deleting follows own vs. others'.
   const canDelete = canModify(access, 'delete', bill.createdById, userId);
+  // The head assigns and reassigns any bill (that covers taking one too);
+  // anyone else adult or above claims one nobody has, or unclaims their own.
+  const canAssign = canAssignBills(role);
+  const claimable =
+    !canAssign && canClaimBills(role) && hasAnyAccess(access, 'bills') &&
+    (!bill.assignee || bill.assignee.id === userId);
   const queryClient = useQueryClient();
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [paying, setPaying] = useState(false);
+  const [assigning, setAssigning] = useState(false);
 
   // Also re-render the server component - the "Paid this month" stat is a
   // server prop and would go stale on invalidation alone.
@@ -457,6 +470,19 @@ function BillRow({
       }),
     onSuccess: () => {
       toast.success('Bill duplicated');
+      refresh();
+    },
+  });
+
+  const claim = useMutation({
+    mutationFn: (assignedUserId: string | null) => assignBillRequest(bill.id, assignedUserId),
+    onSuccess: (_bill, assignedUserId) => {
+      toast.success(assignedUserId ? 'Bill claimed' : 'Bill unclaimed');
+      refresh();
+    },
+    // Someone else may have claimed it first: say so and show who has it now.
+    onError: (err) => {
+      toast.error(err instanceof ApiError ? err.message : "Couldn't change who has this bill");
       refresh();
     },
   });
@@ -536,12 +562,35 @@ function BillRow({
       )}
       <Badge variant={statusVariant}>{statusLabel}</Badge>
 
-      {access.create || canDelete ? (
+      {access.create || canDelete || canAssign || claimable ? (
         <div className="relative z-10 flex items-center gap-1">
           {access.create && bill.status === 'unpaid' ? (
             <Button variant="outline" size="sm" onClick={() => setPaying(true)}>
               <CheckCircle2 />
               Mark paid
+            </Button>
+          ) : null}
+          {claimable ? (
+            <Button
+              variant={bill.assignee ? 'ghost' : 'outline'}
+              size="sm"
+              disabled={claim.isPending}
+              onClick={() => claim.mutate(bill.assignee ? null : userId)}
+            >
+              {claim.isPending ? (
+                <Loader2 className="animate-spin" />
+              ) : bill.assignee ? (
+                <UserMinus />
+              ) : (
+                <UserPlus />
+              )}
+              {bill.assignee ? 'Unclaim' : 'Claim'}
+            </Button>
+          ) : null}
+          {canAssign ? (
+            <Button variant="outline" size="sm" onClick={() => setAssigning(true)}>
+              <UserCog />
+              {bill.assignee ? 'Reassign' : 'Assign'}
             </Button>
           ) : null}
           {access.create ? (
@@ -582,6 +631,19 @@ function BillRow({
         />
       ) : null}
 
+      {assigning ? (
+        <AssignBillDialog
+          bill={bill}
+          members={members}
+          userId={userId}
+          onClose={() => setAssigning(false)}
+          onSaved={() => {
+            setAssigning(false);
+            refresh();
+          }}
+        />
+      ) : null}
+
       <ConfirmDialog
         open={confirmDelete}
         onClose={() => setConfirmDelete(false)}
@@ -595,6 +657,97 @@ function BillRow({
         destructive
       />
     </li>
+  );
+}
+
+/** Set who has a bill (null: nobody). The server decides who may (assignBill). */
+function assignBillRequest(id: string, assignedUserId: string | null) {
+  return apiFetch<BillDTO>('/api/bills/assign', {
+    method: 'POST',
+    body: JSON.stringify({ id, assignedUserId }),
+  });
+}
+
+/** The head's Assign / Reassign: pick who has the bill, or nobody. */
+function AssignBillDialog({
+  bill,
+  members,
+  userId,
+  onClose,
+  onSaved,
+}: {
+  bill: BillDTO;
+  members: MemberDTO[];
+  userId: string;
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const current = bill.assignee?.id ?? '';
+  const [assignedUserId, setAssignedUserId] = useState(current);
+  const [error, setError] = useState<string | null>(null);
+
+  const save = useMutation({
+    mutationFn: () => assignBillRequest(bill.id, assignedUserId || null),
+    onSuccess: () => {
+      const name = members.find((m) => m.id === assignedUserId)?.name;
+      toast.success(name ? `Bill assigned to ${name}` : 'Bill unassigned');
+      onSaved();
+    },
+    onError: (err) => setError(err instanceof ApiError ? err.message : "Couldn't assign the bill"),
+  });
+
+  return (
+    <Dialog
+      open
+      onClose={onClose}
+      title={bill.assignee ? 'Reassign bill' : 'Assign bill'}
+      footer={
+        <>
+          <Button variant="ghost" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button
+            type="submit"
+            form="assign-bill-form"
+            disabled={save.isPending || assignedUserId === current}
+          >
+            {save.isPending ? <Loader2 className="animate-spin" /> : null}
+            Save
+          </Button>
+        </>
+      }
+    >
+      <form
+        id="assign-bill-form"
+        className="space-y-4"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!save.isPending && assignedUserId !== current) save.mutate();
+        }}
+      >
+        {error ? (
+          <p className="text-sm text-destructive" role="alert">
+            {error}
+          </p>
+        ) : null}
+        <div className="space-y-1.5">
+          <Label htmlFor="assign-bill-member">Who pays “{bill.name}”</Label>
+          <Select
+            id="assign-bill-member"
+            data-autofocus
+            value={assignedUserId}
+            onChange={(e) => setAssignedUserId(e.target.value)}
+          >
+            <option value="">Nobody</option>
+            {members.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.id === userId ? `${m.name} (you)` : m.name}
+              </option>
+            ))}
+          </Select>
+        </div>
+      </form>
+    </Dialog>
   );
 }
 

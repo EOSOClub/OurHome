@@ -23,7 +23,8 @@ const matches = (p: Payment, where: Where): boolean =>
   (where.NOT === undefined || !matches(p, where.NOT));
 
 const prisma = {
-  bill: { findFirst: vi.fn(), findMany: vi.fn(), update: vi.fn(), delete: vi.fn(), create: vi.fn() },
+  bill: { findFirst: vi.fn(), findMany: vi.fn(), update: vi.fn(), updateMany: vi.fn(), delete: vi.fn(), create: vi.fn() },
+  user: { findFirst: vi.fn() },
   billPayment: {
     updateMany: vi.fn(async ({ where, data }: { where: Where; data: Partial<Payment> }) => {
       const hit = payments.filter((p) => matches(p, where));
@@ -55,7 +56,8 @@ vi.mock('@/server/db/prisma', () => ({ prisma }));
 vi.mock('@/server/services/activityService', () => ({ logActivity: vi.fn() }));
 vi.mock('@/server/services/pointsService', () => ({ getPointsSettings: vi.fn(async () => ({ timezone: 'UTC' })) }));
 
-const { listBills, getBillDetail, markBillPaid, deleteBill, countsTowardBalance, updateBill, createBill } = await import('./billService');
+const { listBills, getBillDetail, markBillPaid, deleteBill, countsTowardBalance, updateBill, createBill, assignBill } = await import('./billService');
+const { logActivity } = await import('@/server/services/activityService');
 const { getPointsSettings } = await import('@/server/services/pointsService');
 
 const OCT_1 = new Date('2026-10-01T12:00:00Z');
@@ -365,5 +367,118 @@ describe('a repeating bill made without a due date', () => {
     prisma.bill.update.mockResolvedValueOnce(bill({ dueDate: null }));
     await updateBill('h1', 'u1', { id: 'b1', dueDate: null, recurrence: monthly } as never);
     expect(prisma.recurrenceRule.update.mock.calls[0][0].data.anchorDate).toEqual(NOON_NOV_7_CHICAGO);
+  });
+});
+
+describe('claiming and assigning a bill', () => {
+  const head = { id: 'u-head', role: 'head' };
+  const adult = { id: 'u-adult', role: 'adult' };
+  const teen = { id: 'u-teen', role: 'teen' };
+  const NOBODY = { OR: [{ assignedUserId: null }, { assignedUserId: { isSet: false } }] };
+
+  // The bill as assignBill first reads it, then as it reads it back after the change.
+  function held(by: { id: string; name: string } | null) {
+    prisma.bill.findFirst
+      .mockResolvedValueOnce({ id: 'b2', name: 'Water', assignedUserId: by?.id ?? null, assignee: by ? { name: by.name } : null })
+      .mockResolvedValueOnce(water);
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    payments = [];
+    // A refused change never reads the bill back: drop its unused queued read.
+    prisma.bill.findFirst.mockReset();
+    prisma.bill.updateMany.mockResolvedValue({ count: 1 });
+    prisma.user.findFirst.mockImplementation(async ({ where }) => ({ name: where.id === 'u-adult' ? 'Sam' : 'Alex' }));
+  });
+
+  it('lets an adult claim a bill nobody has, only while nobody has it', async () => {
+    held(null);
+    await assignBill('h1', adult, { id: 'b2', assignedUserId: 'u-adult' });
+    expect(prisma.bill.updateMany).toHaveBeenCalledWith({
+      where: { id: 'b2', householdId: 'h1', ...NOBODY },
+      data: { assignedUserId: 'u-adult' },
+    });
+    expect(vi.mocked(logActivity).mock.calls[0][0].message).toBe('claimed bill “Water”');
+  });
+
+  it('tells the second of two people claiming at once that someone beat them to it', async () => {
+    held(null);
+    prisma.bill.updateMany.mockResolvedValueOnce({ count: 0 });
+    await expect(assignBill('h1', adult, { id: 'b2', assignedUserId: 'u-adult' })).rejects.toMatchObject({ name: 'ConflictError' });
+    expect(logActivity).not.toHaveBeenCalled();
+  });
+
+  it('lets an adult unclaim their own bill', async () => {
+    held({ id: 'u-adult', name: 'Sam' });
+    await assignBill('h1', adult, { id: 'b2', assignedUserId: null });
+    expect(prisma.bill.updateMany).toHaveBeenCalledWith({
+      where: { id: 'b2', householdId: 'h1', assignedUserId: 'u-adult' },
+      data: { assignedUserId: null },
+    });
+    expect(vi.mocked(logActivity).mock.calls[0][0].message).toBe('unclaimed bill “Water”');
+  });
+
+  it("refuses an adult taking someone else's bill, and says who has it", async () => {
+    held({ id: 'u-other', name: 'Alex' });
+    await expect(assignBill('h1', adult, { id: 'b2', assignedUserId: 'u-adult' })).rejects.toThrow(
+      'Alex already has this bill. Ask the head of house to reassign it.',
+    );
+    expect(prisma.bill.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('refuses an adult giving a bill nobody has to someone else', async () => {
+    held(null);
+    await expect(assignBill('h1', adult, { id: 'b2', assignedUserId: 'u-other' })).rejects.toThrow(
+      'Only the head of house can give a bill to someone else.',
+    );
+  });
+
+  it('refuses a teen claiming', async () => {
+    held(null);
+    await expect(assignBill('h1', teen, { id: 'b2', assignedUserId: 'u-teen' })).rejects.toThrow(
+      'Only adults and above can claim bills.',
+    );
+    expect(prisma.bill.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('lets the head reassign a bill from one member to another', async () => {
+    held({ id: 'u-other', name: 'Alex' });
+    await assignBill('h1', head, { id: 'b2', assignedUserId: 'u-adult' });
+    expect(prisma.bill.updateMany).toHaveBeenCalledWith({
+      where: { id: 'b2', householdId: 'h1', assignedUserId: 'u-other' },
+      data: { assignedUserId: 'u-adult' },
+    });
+    expect(vi.mocked(logActivity).mock.calls[0][0].message).toBe('gave bill “Water” to Sam');
+  });
+
+  it('lets the head unassign a bill', async () => {
+    held({ id: 'u-other', name: 'Alex' });
+    await assignBill('h1', head, { id: 'b2', assignedUserId: null });
+    expect(prisma.bill.updateMany.mock.calls[0][0].data).toEqual({ assignedUserId: null });
+    expect(vi.mocked(logActivity).mock.calls[0][0].message).toBe('unassigned bill “Water”');
+  });
+
+  it('refuses someone outside the household', async () => {
+    held(null);
+    prisma.user.findFirst.mockResolvedValueOnce(null);
+    await expect(assignBill('h1', head, { id: 'b2', assignedUserId: 'u-stranger' })).rejects.toMatchObject({
+      name: 'UnprocessableError',
+      field: 'assignedUserId',
+    });
+    expect(prisma.user.findFirst).toHaveBeenCalledWith({ where: { id: 'u-stranger', householdId: 'h1' }, select: { name: true } });
+    expect(prisma.bill.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('changes nothing when the bill already has that person', async () => {
+    held({ id: 'u-adult', name: 'Sam' });
+    await assignBill('h1', adult, { id: 'b2', assignedUserId: 'u-adult' });
+    expect(prisma.bill.updateMany).not.toHaveBeenCalled();
+    expect(logActivity).not.toHaveBeenCalled();
+  });
+
+  it('404s a bill from another household', async () => {
+    prisma.bill.findFirst.mockResolvedValueOnce(null);
+    await expect(assignBill('h1', head, { id: 'b9', assignedUserId: null })).rejects.toMatchObject({ name: 'NotFoundError' });
   });
 });

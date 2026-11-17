@@ -155,6 +155,43 @@ export function canBeSupervised(role: string): boolean {
 }
 
 // ---------------------------------------------------------------------------
+// Bills: who is responsible for paying one. An adult or above may claim a bill
+// nobody has, and unclaim one they claimed; only the head gives a bill to
+// someone else or moves it between people. (The bill form's Responsible field
+// follows the page-access grid below, like every other field in that form.)
+// ---------------------------------------------------------------------------
+
+/** The lowest role that may claim a bill. */
+const BILL_CLAIM_MIN_ROLE: UserRole = 'adult';
+
+/** Whether someone with this role may claim a bill nobody has: adults and up. */
+export function canClaimBills(role: string): boolean {
+  return isUserRole(role) && ROLE_RANK[role] >= ROLE_RANK[BILL_CLAIM_MIN_ROLE];
+}
+
+/** Whether someone with this role may assign and reassign bills: the head. */
+export function canAssignBills(role: string): boolean {
+  return role === 'head';
+}
+
+/**
+ * Whether `actor` may change a bill's responsible member from `current` to
+ * `next` (null: nobody). The head always may; an adult or above only to claim
+ * a bill nobody has for themselves, or to unclaim their own.
+ */
+export function canChangeBillAssignee(
+  actor: { id: string; role: string },
+  current: string | null,
+  next: string | null,
+): boolean {
+  if (canAssignBills(actor.role)) return true;
+  if (!canClaimBills(actor.role)) return false;
+  if (current === null) return next === actor.id;
+  if (current === actor.id) return next === null;
+  return false;
+}
+
+// ---------------------------------------------------------------------------
 // Page access: what someone may add, edit and delete on each feature page.
 //
 // Resolution (resolveAccess): the head always has everything. Everyone else

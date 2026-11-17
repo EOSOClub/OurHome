@@ -38,6 +38,7 @@ export default async function BillsPage() {
       members={members}
       access={access.bills}
       userId={user.id}
+      role={user.role}
       paidThisMonth={paidAgg._sum.amount ?? 0}
     />
   );

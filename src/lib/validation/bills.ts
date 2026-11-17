@@ -98,3 +98,10 @@ export const updatePaymentSchema = z.object({
 export type UpdatePaymentInput = z.infer<typeof updatePaymentSchema>;
 
 export const billIdSchema = z.object({ id: recordId });
+
+// Who is responsible for a bill: a member's id, or null for nobody.
+export const assignBillSchema = z.object({
+  id: recordId,
+  assignedUserId: recordId.nullable(),
+});
+export type AssignBillInput = z.infer<typeof assignBillSchema>;

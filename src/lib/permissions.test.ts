@@ -6,8 +6,11 @@ import {
   BUILTIN_ROLE_ACCESS,
   FULL_ACCESS,
   can,
+  canAssignBills,
   canAssignRole,
   canBeSupervised,
+  canChangeBillAssignee,
+  canClaimBills,
   canManageMember,
   canSupervise,
   canModify,
@@ -128,6 +131,40 @@ describe('supervision roles', () => {
   it('supervises only teens and children', () => {
     expect(['teen', 'child'].map(canBeSupervised)).toEqual([true, true]);
     expect(['head', 'manager', 'adult', 'guest', ''].map(canBeSupervised)).toEqual([false, false, false, false, false]);
+  });
+});
+
+describe('bill claiming and assigning', () => {
+  it('lets adults and up claim, and only the head assign', () => {
+    expect(['head', 'manager', 'adult', 'teen', 'child', 'guest', ''].map(canClaimBills)).toEqual([
+      true, true, true, false, false, false, false,
+    ]);
+    expect(['head', 'manager', 'adult', 'teen', ''].map(canAssignBills)).toEqual([true, false, false, false, false]);
+  });
+
+  it('lets an adult or manager claim a bill nobody has, or unclaim their own, and nothing else', () => {
+    for (const role of ['adult', 'manager']) {
+      const me = { id: 'me', role };
+      expect(canChangeBillAssignee(me, null, 'me')).toBe(true);
+      expect(canChangeBillAssignee(me, 'me', null)).toBe(true);
+      expect(canChangeBillAssignee(me, null, 'other')).toBe(false);
+      expect(canChangeBillAssignee(me, 'other', 'me')).toBe(false);
+      expect(canChangeBillAssignee(me, 'other', null)).toBe(false);
+      expect(canChangeBillAssignee(me, 'me', 'other')).toBe(false);
+    }
+  });
+
+  it('lets the head move any bill anywhere', () => {
+    const head = { id: 'h', role: 'head' };
+    expect(canChangeBillAssignee(head, 'a', 'b')).toBe(true);
+    expect(canChangeBillAssignee(head, 'a', null)).toBe(true);
+    expect(canChangeBillAssignee(head, null, 'b')).toBe(true);
+  });
+
+  it('never lets a teen, child or guest claim', () => {
+    for (const role of ['teen', 'child', 'guest']) {
+      expect(canChangeBillAssignee({ id: 'me', role }, null, 'me')).toBe(false);
+    }
   });
 });
 

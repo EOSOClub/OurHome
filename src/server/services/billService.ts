@@ -3,7 +3,13 @@ import { getPointsSettings } from '@/server/services/pointsService';
 import { prisma } from '@/server/db/prisma';
 import { logActivity } from '@/server/services/activityService';
 import { billIdsOnCalendar, syncBillEvent } from '@/server/services/billCalendarService';
-import { ConflictError, NotFoundError } from '@/server/services/errors';
+import {
+  ConflictError,
+  ForbiddenError,
+  NotFoundError,
+  UnprocessableError,
+} from '@/server/services/errors';
+import { canAssignBills, canChangeBillAssignee, canClaimBills } from '@/lib/permissions';
 import { queueInboxChange } from '@/server/inbox/changes';
 import {
   nextAfterOccurrence,
@@ -16,6 +22,7 @@ import { localDateOf, localTimeAt } from '@/lib/taskCycles';
 import type { BillDTO, BillDetailDTO, BillPaymentDTO } from '@/lib/types';
 import type { RecurrenceInput } from '@/lib/validation/task';
 import type {
+  AssignBillInput,
   CreateBillInput,
   MarkBillPaidInput,
   UpdateBillInput,
@@ -495,6 +502,87 @@ export async function updateBill(
 
   const onCalendar = await billIdsOnCalendar(householdId, [bill.updated]);
   return billToDTO(bill.updated, bill.stats, onCalendar.has(id));
+}
+
+/** A bill nobody is responsible for: the field null, or never set (imported bills). */
+const NOBODY: Prisma.BillWhereInput = {
+  OR: [{ assignedUserId: null }, { assignedUserId: { isSet: false } }],
+};
+
+/**
+ * Set who is responsible for a bill (null: nobody), from the Claim and Assign
+ * buttons on the bills list. The head assigns anyone; an adult or above claims
+ * a bill nobody has, or unclaims their own (canChangeBillAssignee). The
+ * change only lands while the bill is still as it was read, so when two people
+ * claim the same bill at once, one gets it and the other is told.
+ */
+export async function assignBill(
+  householdId: string,
+  actor: { id: string; role: string },
+  input: AssignBillInput,
+): Promise<BillDTO> {
+  const { id, assignedUserId: next } = input;
+  const existing = await prisma.bill.findFirst({
+    where: { id, householdId },
+    select: { id: true, name: true, assignedUserId: true, assignee: { select: { name: true } } },
+  });
+  if (!existing) throw new NotFoundError(`Bill ${id} not found.`);
+  const current = existing.assignedUserId ?? null;
+
+  if (!canClaimBills(actor.role) && !canAssignBills(actor.role)) {
+    throw new ForbiddenError('Only adults and above can claim bills.');
+  }
+
+  if (current !== next) {
+    if (!canChangeBillAssignee(actor, current, next)) {
+      throw new ForbiddenError(
+        current && current !== actor.id
+          ? `${existing.assignee?.name ?? 'Someone else'} already has this bill. Ask the head of house to reassign it.`
+          : 'Only the head of house can give a bill to someone else.',
+      );
+    }
+
+    let assigneeName: string | null = null;
+    if (next) {
+      const member = await prisma.user.findFirst({
+        where: { id: next, householdId },
+        select: { name: true },
+      });
+      if (!member) throw new UnprocessableError('That person is not in this household.', 'assignedUserId');
+      assigneeName = member.name;
+    }
+
+    await prisma.$transaction(async (tx) => {
+      const { count } = await tx.bill.updateMany({
+        where: { id, householdId, ...(current ? { assignedUserId: current } : NOBODY) },
+        data: { assignedUserId: next },
+      });
+      if (count === 0) {
+        throw new ConflictError('Someone changed who has this bill just now. Look again and try once more.');
+      }
+      const message = canAssignBills(actor.role)
+        ? next === actor.id
+          ? `took bill “${existing.name}”`
+          : next
+            ? `gave bill “${existing.name}” to ${assigneeName}`
+            : `unassigned bill “${existing.name}”`
+        : next
+          ? `claimed bill “${existing.name}”`
+          : `unclaimed bill “${existing.name}”`;
+      await logActivity(
+        { householdId, actorId: actor.id, verb: 'updated', subjectType: 'bill', subjectId: id, message },
+        tx,
+      );
+    });
+  }
+
+  const bill = await prisma.bill.findFirst({ where: { id, householdId }, include: billInclude });
+  if (!bill) throw new NotFoundError(`Bill ${id} not found.`);
+  const [stats, onCalendar] = await Promise.all([
+    paymentStats(prisma, bill),
+    billIdsOnCalendar(householdId, [bill]),
+  ]);
+  return billToDTO(bill, stats, onCalendar.has(id));
 }
 
 /**

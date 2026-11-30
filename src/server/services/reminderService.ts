@@ -4,6 +4,7 @@ import { dateBefore, dateOnOrBefore } from '@/server/db/dateFilters';
 import { sendEmail } from '@/server/email/mailer';
 import { buildReminderEmail } from '@/server/email/notificationEmail';
 import { pushSync } from '@/server/services/pushService';
+import { RERING_GAP_MS, markDelivered, recentlyRang } from '@/server/services/alertRingService';
 import { membersWithAccess } from '@/server/services/permissionService';
 import type { AccessPage } from '@/lib/permissions';
 import type { NotificationType } from '@/lib/enums';
@@ -55,6 +56,8 @@ export interface ReminderCandidate {
   /** Who sees it: the people tied to the subject (assignee, creator), plus
    *  the page's managers once [withManagers] has run. */
   audienceUserIds: string[];
+  /** What its ring is remembered under when that isn't the dedupeKey (see [ringKey]). */
+  ring?: string;
 }
 
 export interface TaskLike {
@@ -118,6 +121,10 @@ export function buildOverdueReminders(
       subjectType: 'task',
       subjectId: t.id,
       audienceUserIds: tiedUsers(t.assigneeId, t.createdById),
+      // A repeating task keeps its id from one time round to the next (and
+      // may change hands), so each due date is its own ring: today's overdue
+      // dishes aren't hushed because yesterday's rang.
+      ring: `overdue:task:${t.id}:${t.dueDate!.toISOString()}`,
     }));
 }
 
@@ -387,6 +394,18 @@ export function selectNewReminders(
   return candidates.filter((c) => !existing.has(c.dedupeKey));
 }
 
+/**
+ * What a reminder's ring is remembered under (AlertRing), so one that goes
+ * away and comes back within a day stays quiet. Its own key, except: a task,
+ * which names its due date ([ReminderCandidate.ring]), and stock, where an
+ * item's "low" and "running out" reminders replace each other as its count
+ * moves, and that swap is the same news about the same item.
+ */
+export function ringKey(c: Pick<ReminderCandidate, 'dedupeKey' | 'subjectType' | 'subjectId' | 'ring'>): string {
+  if (c.ring) return c.ring;
+  return c.subjectType === 'inventory_item' ? `stock:${c.subjectId}` : c.dedupeKey;
+}
+
 /** The page whose managers hear about each kind of subject. */
 const SUBJECT_PAGE: Record<string, AccessPage> = {
   task: 'tasks',
@@ -647,7 +666,7 @@ async function reconcileReminders(
   let created: ReminderCandidate[] = [];
   for (let attempt = 1; ; attempt++) {
     try {
-      created = await writeReminders(householdId, candidates);
+      created = await writeReminders(householdId, candidates, now);
       break;
     } catch (err) {
       if (!isWriteConflict(err)) throw err;
@@ -659,8 +678,8 @@ async function reconcileReminders(
   }
 
   // Wake the phones of whoever can see a new row so the app alerts now rather
-  // than on its next hourly check. Only for new rows: refreshes are silent
-  // there too.
+  // than on its next hourly check. Only for new rows that ring: refreshes are
+  // silent there too, and so is one that came back within a day of ringing.
   if (created.length > 0) {
     pushSync(householdId, { userIds: created.flatMap((c) => c.audienceUserIds) }, 'reminder');
   }
@@ -675,6 +694,7 @@ async function reconcileReminders(
         where: { householdId },
         select: { id: true, email: true },
       });
+      const mailed = new Set<string>();
       await Promise.all(
         created.flatMap((c) => {
           const { subject, text } = buildReminderEmail(c);
@@ -682,14 +702,22 @@ async function reconcileReminders(
           // address nobody reads: they get the bell and the phone, not mail.
           const mailable = reminderRecipients(c, members).filter((m) => !isPlaceholderEmail(m.email));
           return mailable.map((m) =>
-            send({ to: m.email, subject, text }).catch((err) => {
-              console.warn(
-                `[reminders] failed to email ${m.email} for ${c.dedupeKey}:`,
-                err,
-              );
-            }),
+            send({ to: m.email, subject, text })
+              .then(() => void mailed.add(c.dedupeKey))
+              .catch((err) => {
+                console.warn(
+                  `[reminders] failed to email ${m.email} for ${c.dedupeKey}:`,
+                  err,
+                );
+              }),
           );
         }),
+      );
+      // An email that went out reached someone: the ring counts from now.
+      await markDelivered(
+        householdId,
+        created.filter((c) => mailed.has(c.dedupeKey)).map((c) => ({ dedupeKey: c.dedupeKey, ringKey: ringKey(c) })),
+        new Date(),
       );
     } catch (err) {
       console.warn('[reminders] failed to send reminder emails:', err);
@@ -699,9 +727,17 @@ async function reconcileReminders(
 
 /**
  * Write the household's generated rows to match [candidates] in one
- * transaction (see generateReminders), and return the ones that are new.
+ * transaction (see generateReminders), and return the ones that ring: a
+ * new row whose reminder already rang in the last day (it went away and came
+ * back) is written quiet and left out, so it's in the bell without a push,
+ * a phone alert or an email. If it's still there once that day is up, it
+ * rings then.
  */
-async function writeReminders(householdId: string, candidates: ReminderCandidate[]): Promise<ReminderCandidate[]> {
+async function writeReminders(
+  householdId: string,
+  candidates: ReminderCandidate[],
+  now: Date,
+): Promise<ReminderCandidate[]> {
   const keep = candidates.map((c) => c.dedupeKey);
 
   // Snapshot existing generated keys so we can tell created from refreshed:
@@ -713,12 +749,20 @@ async function writeReminders(householdId: string, candidates: ReminderCandidate
       type: { in: MANAGED_TYPES },
       dedupeKey: { not: null },
     },
-    select: { dedupeKey: true },
+    select: { dedupeKey: true, quiet: true },
   });
   const created = selectNewReminders(
     candidates,
     existing.map((n) => n.dedupeKey!),
   );
+  // Rows that came back quietly and are still there: once a day has passed
+  // since their ring they ring again, so "quiet" never means "never".
+  const hushed = new Set(existing.filter((n) => n.quiet === true).map((n) => n.dedupeKey!));
+  const waiting = candidates.filter((c) => hushed.has(c.dedupeKey));
+  const rang = await recentlyRang(householdId, [...created, ...waiting].map(ringKey), RERING_GAP_MS, now);
+  const ringing = [...created, ...waiting].filter((c) => !rang.has(ringKey(c)));
+  const quiet = new Set(created.filter((c) => rang.has(ringKey(c))).map((c) => c.dedupeKey));
+  const late = new Set(waiting.filter((c) => !rang.has(ringKey(c))).map((c) => c.dedupeKey));
 
   await prisma.$transaction(async (tx) => {
     for (const c of candidates) {
@@ -735,6 +779,8 @@ async function writeReminders(householdId: string, candidates: ReminderCandidate
           type: c.type,
           subjectId: c.subjectId,
           audienceUserIds: c.audienceUserIds,
+          ringKey: ringKey(c),
+          ...(late.has(c.dedupeKey) ? { quiet: false } : {}),
         },
         create: {
           householdId,
@@ -749,6 +795,10 @@ async function writeReminders(householdId: string, candidates: ReminderCandidate
           // Write the field explicitly so unread rows match `readAt: null`
           // (Mongo leaves an omitted optional field unset; see notificationService).
           readAt: null,
+          quiet: quiet.has(c.dedupeKey),
+          // Its ring is remembered once it reaches someone (markDelivered).
+          ringKey: ringKey(c),
+          deliveredAt: null,
         },
       });
     }
@@ -762,5 +812,5 @@ async function writeReminders(householdId: string, candidates: ReminderCandidate
       },
     });
   });
-  return created;
+  return ringing;
 }

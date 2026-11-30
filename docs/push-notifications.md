@@ -116,7 +116,15 @@ the app still builds and works, just without instant alerts.
 
 - A push only wakes the phone. It alerts for **new** waiting requests, new bug
   reports and deadline milestones. Anything it already alerted about stays
-  quiet until the hourly reminder repeats it.
+  quiet; the hourly check follows the same rule and repeats nothing.
+- A reminder or phone alert that goes away and comes back within a day is
+  written with `quiet: true` (`alertRingService`): it is in the bell, but no
+  push or email is sent and the app doesn't alert for it. The day counts from
+  when the first one reached someone (`Notification.deliveredAt`: listed for
+  them, or emailed), so one nobody got rings in full when it returns.
+- The app puts back, silently, a request or reminder alert that Android
+  dropped (reboot, app update, force stop). One the user swiped away or
+  tapped stays away (`ShadeMemory`).
 - Signing out in the app removes that phone from the server. A phone that
   signs in as someone else moves to the new account.
 - Phones with aggressive battery savers (some Samsung, Xiaomi, OnePlus models)

@@ -383,9 +383,10 @@ All models have services and UI: `Household`, `User`/`Session`/`Account`/
     `startsAt` and an optional `endsAt`. Both use `details` for the why, and
     can't be edited once approved.
   - **Phone reminders (Android app):** a WorkManager job polls `/api/requests`
-    hourly and notifies the signed-in user while anything awaits *their*
-    acceptance (open approve-workflow requests they decide; pending maintenance
-    assigned to them). The same poll sends maintenance deadline reminders from `dueAt`:
+    hourly and notifies the signed-in user once for each request that awaits
+    *their* acceptance (open approve-workflow requests they decide; pending
+    maintenance assigned to them); a request still waiting isn't alerted
+    again. The same poll sends maintenance deadline reminders from `dueAt`:
     the assignee is told the day before, on the day, and daily while overdue;
     the requester once when it goes overdue. Every request change also sends
     an instant push (see *Instant push* below), so the hourly poll is now the

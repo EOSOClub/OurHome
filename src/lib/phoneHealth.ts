@@ -133,6 +133,22 @@ const EMERGENCY_LEFT: Record<EmergencyCountdown, string> = {
 };
 
 /** The problems that mean the phone went quiet (only one is ever given). */
+/**
+ * Problems that come and go by themselves through a normal day: the battery
+ * runs down again, the phone drops off the network again. Each of these rings
+ * a supervisor at most once a day per child (alertRingService); coming back
+ * sooner, it's in the bell without an alert. Everything else is something
+ * done on the phone (a protection turned off, the app removed, an emergency
+ * unlock) and rings every time.
+ */
+export const DAILY_RING_PROBLEMS: ReadonlySet<PhoneProblem> = new Set([
+  'quiet',
+  'switched_off',
+  'battery_flat',
+  'no_signal',
+  'battery_low',
+]);
+
 export const SILENT_PROBLEMS: ReadonlySet<PhoneProblem> = new Set([
   'quiet',
   'app_removed',

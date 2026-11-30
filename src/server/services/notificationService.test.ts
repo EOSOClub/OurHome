@@ -10,8 +10,12 @@ const prisma = {
   notification: {
     updateMany: vi.fn(async (): Promise<{ count: number }> => ({ count: 0 })),
     findFirst: vi.fn(async (): Promise<{ id: string } | null> => null),
+    findMany: vi.fn(async (): Promise<unknown[]> => []),
+    count: vi.fn(async () => 0),
   },
 };
+const rings = { markDelivered: vi.fn(async () => undefined) };
+vi.mock('@/server/services/alertRingService', () => rings);
 vi.mock('@/server/db/prisma', () => ({ prisma }));
 vi.mock('@/server/services/reminderService', () => ({ MANAGED_TYPES: ['overdue'] }));
 vi.mock('@/server/services/serverAdminService', () => ({
@@ -20,7 +24,7 @@ vi.mock('@/server/services/serverAdminService', () => ({
 const push = { pushSync: vi.fn() };
 vi.mock('@/server/services/pushService', () => push);
 
-const { markRead, visibleTo, addressedTypes } = await import('./notificationService');
+const { listNotifications, markRead, visibleTo, addressedTypes } = await import('./notificationService');
 
 const ID_A = 'c' + 'a'.repeat(24);
 const ID_B = 'c' + 'b'.repeat(24);
@@ -65,6 +69,64 @@ describe('markRead', () => {
     await markRead('h1', 'u1', { all: true });
     expect(whereOf(0)).toHaveLength(2);
     expect(push.pushSync).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('listing is when an alert reaches someone', () => {
+  // A ring is remembered from the moment its row is listed for someone it's
+  // for (their bell, or their phone's check), not from when it was written.
+  const row = (over: Record<string, unknown>) => ({
+    id: 'n',
+    type: 'phone_alert',
+    title: 'T',
+    body: null,
+    channel: 'in_app',
+    subjectType: 'phone',
+    subjectId: 'mia',
+    dedupeKey: 'k',
+    readAt: null,
+    readByUserIds: [],
+    quiet: false,
+    ringKey: null,
+    deliveredAt: null,
+    createdAt: new Date('2026-11-30T12:00:00Z'),
+    ...over,
+  });
+
+  it('marks the listed rows whose ring is remembered, once, and not quiet or ring-every-time ones', async () => {
+    prisma.notification.findMany.mockResolvedValueOnce([
+      row({ id: 'a', dedupeKey: 'phone:battery_low:mia:u1', ringKey: 'phone:battery_low:mia:u1' }),
+      row({ id: 'b', dedupeKey: 'phone:quiet:mia:u1', ringKey: 'phone:quiet:mia:u1', deliveredAt: new Date() }),
+      row({ id: 'c', dedupeKey: 'phone:no_signal:mia:u1', ringKey: 'phone:no_signal:mia:u1', quiet: true }),
+      row({ id: 'd', dedupeKey: 'phone:location_off:mia:u1' }),
+    ]);
+    const list = await listNotifications('h1', 'u1', { unreadOnly: true, limit: 50 });
+    expect(list.items.map((n) => [n.id, n.quiet])).toEqual([['a', false], ['b', false], ['c', true], ['d', false]]);
+    expect(rings.markDelivered).toHaveBeenCalledTimes(1);
+    const [household, rows] = rings.markDelivered.mock.calls[0] as unknown as [string, { id: string }[]];
+    expect(household).toBe('h1');
+    expect(rows.map((r) => r.id)).toEqual(['a']);
+  });
+
+  it('leaves out the extra row fetched only to know whether there are more', async () => {
+    prisma.notification.findMany.mockResolvedValueOnce([
+      row({ id: 'a', ringKey: 'ra' }),
+      row({ id: 'b', dedupeKey: 'k2', ringKey: 'rb' }),
+    ]);
+    const list = await listNotifications('h1', 'u1', { unreadOnly: true, limit: 1 });
+    expect(list.hasMore).toBe(true);
+    const [, rows] = rings.markDelivered.mock.calls[0] as unknown as [string, { id: string }[]];
+    expect(rows.map((r) => r.id)).toEqual(['a']);
+  });
+
+  it('still lists when the delivery could not be noted', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    prisma.notification.findMany.mockResolvedValueOnce([row({ id: 'a', ringKey: 'ra' })]);
+    rings.markDelivered.mockRejectedValueOnce(new Error('database hiccup'));
+    await expect(listNotifications('h1', 'u1', { unreadOnly: true, limit: 50 })).resolves.toMatchObject({
+      items: [{ id: 'a' }],
+    });
+    warn.mockRestore();
   });
 });
 

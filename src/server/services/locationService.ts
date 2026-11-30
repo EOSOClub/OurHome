@@ -2,6 +2,7 @@ import { prisma } from '@/server/db/prisma';
 import { ConflictError, ForbiddenError, NotFoundError } from '@/server/services/errors';
 import {
   REMINDER_FRESH_MS,
+  STORE_REMINDER_GAP_MS,
   homeReminderDue,
   isSharing,
   locationConsent,
@@ -14,6 +15,7 @@ import { closeExpiredLiveChecks, endLiveChecksOn } from '@/server/services/liveC
 import { saveBattery } from '@/server/services/batteryService';
 import { myTasksDueToday } from '@/server/services/dashboardService';
 import { getHouseholdFeatures } from '@/server/services/serverAdminService';
+import { recentlyRang, rememberRings } from '@/server/services/alertRingService';
 import type { MemberPresenceDTO, PresenceReportDTO } from '@/lib/types';
 import type { ReportPresenceInput, UpdateLocationConsentInput } from '@/lib/validation/location';
 
@@ -116,7 +118,7 @@ export async function reportPresence(
     return { reminder: null, home: await homeReminder(householdId, userId, stored?.homeReminderAt ?? null, now) };
   }
   if (place.kind !== 'store' || place.shoppingListIds.length === 0) return { reminder: null, home: null };
-  return { reminder: await storeReminder(householdId, place), home: null };
+  return { reminder: await storeReminder(householdId, userId, place, now), home: null };
 }
 
 /**
@@ -138,11 +140,19 @@ async function homeReminder(
   return due;
 }
 
-/** The store's linked lists that still have something to buy; null if none. */
+/**
+ * The store's linked lists that still have something to buy; null if none,
+ * or when this store already reminded them in the last few hours
+ * (STORE_REMINDER_GAP_MS).
+ */
 async function storeReminder(
   householdId: string,
+  userId: string,
   place: { id: string; name: string; shoppingListIds: string[] },
+  now: Date,
 ): Promise<PresenceReportDTO['reminder']> {
+  const ring = `store:${place.id}:${userId}`;
+  if ((await recentlyRang(householdId, [ring], STORE_REMINDER_GAP_MS, now)).has(ring)) return null;
   const lists = await prisma.shoppingList.findMany({
     where: { householdId, id: { in: place.shoppingListIds } },
     select: { id: true, name: true, _count: { select: { items: { where: { purchased: false } } } } },
@@ -150,7 +160,13 @@ async function storeReminder(
   const open = lists
     .filter((l) => l._count.items > 0)
     .map((l) => ({ id: l.id, name: l.name, openItems: l._count.items }));
-  return open.length ? { placeId: place.id, placeName: place.name, lists: open } : null;
+  if (open.length === 0) return null;
+  // Best effort: two reports at the same moment can clash on the same row,
+  // and the reminder matters more than the memory of it.
+  await rememberRings(householdId, [ring], now).catch((err) => {
+    console.warn(`[location] couldn't remember the store reminder for ${place.id}:`, err);
+  });
+  return { placeId: place.id, placeName: place.name, lists: open };
 }
 
 /**

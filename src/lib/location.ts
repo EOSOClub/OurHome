@@ -122,6 +122,13 @@ export const REMINDER_FRESH_MS = 15 * 60_000;
  */
 export const HOME_REMINDER_GAP_MS = 4 * 60 * 60_000;
 
+/**
+ * A store's "lists to buy" reminder comes at most this often per person, so
+ * driving past it again, or the phone losing and finding the place, doesn't
+ * bring the same reminder back.
+ */
+export const STORE_REMINDER_GAP_MS = 4 * 60 * 60_000;
+
 /** Whether arriving home now may remind about chores again. */
 export function homeReminderDue(lastRemindedAt: Date | null | undefined, now: Date): boolean {
   return !lastRemindedAt || now.getTime() - lastRemindedAt.getTime() >= HOME_REMINDER_GAP_MS;

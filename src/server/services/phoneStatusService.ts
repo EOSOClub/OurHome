@@ -12,7 +12,9 @@ import { canBeSupervised, canSupervise } from '@/lib/permissions';
 import { sharingMode } from '@/lib/location';
 import { WEB_FILTER_INFO, webFilterOf } from '@/lib/webFilter';
 import { createAllOnce } from '@/server/services/errors';
+import { RERING_GAP_MS, recentlyRang } from '@/server/services/alertRingService';
 import {
+  DAILY_RING_PROBLEMS,
   PHONE_PROBLEMS,
   PHONE_QUICK_QUIET_MS,
   SILENT_PROBLEMS,
@@ -551,7 +553,7 @@ export async function refreshPhoneAlerts(householdId: string, now: Date = new Da
 
   const existing = await prisma.notification.findMany({
     where: { householdId, type: PHONE_ALERT_TYPE, ...(onlyUserIds ? { subjectId: { in: onlyUserIds } } : {}) },
-    select: { id: true, dedupeKey: true },
+    select: { id: true, dedupeKey: true, quiet: true },
   });
   const have = new Set(existing.map((n) => n.dedupeKey));
   const stale = existing
@@ -560,9 +562,26 @@ export async function refreshPhoneAlerts(householdId: string, now: Date = new Da
   if (stale.length) await prisma.notification.deleteMany({ where: { id: { in: stale } } });
 
   const fresh = [...wanted.entries()].filter(([key]) => !have.has(key));
-  if (fresh.length === 0) return;
+  // Alerts that came back quietly and are still wanted: once a day has passed
+  // since their ring they ring after all (a phone that blipped quiet in the
+  // morning and has now been gone since the afternoon).
+  const hushed = existing
+    .filter((n) => n.quiet === true && n.dedupeKey && wanted.has(n.dedupeKey))
+    .map((n) => n.dedupeKey!);
+  if (fresh.length === 0 && hushed.length === 0) return;
+  // A problem that comes and goes by itself (battery, signal) rings each
+  // supervisor once a day: back sooner, its row is written quiet.
+  const daily = fresh.filter(([, a]) => DAILY_RING_PROBLEMS.has(a.problem)).map(([key]) => key);
+  const rang = await recentlyRang(householdId, [...daily, ...hushed], RERING_GAP_MS, now);
+  const late = hushed.filter((key) => !rang.has(key));
+  if (late.length) {
+    await prisma.notification.updateMany({
+      where: { householdId, dedupeKey: { in: late } },
+      data: { quiet: false },
+    });
+  }
   // A check-in and the sweep can write the same alert at the same moment.
-  await createAllOnce(
+  if (fresh.length) await createAllOnce(
     fresh.map(([key, { kid, problem, supervisorId }]) => ({
       householdId,
       userId: supervisorId,
@@ -573,10 +592,17 @@ export async function refreshPhoneAlerts(householdId: string, now: Date = new Da
       subjectId: kid.id,
       dedupeKey: key,
       readAt: null,
+      quiet: rang.has(key),
+      // Only these have their ring remembered, from the moment the alert
+      // reaches the supervisor (alertRingService.markDelivered).
+      ringKey: DAILY_RING_PROBLEMS.has(problem) ? key : null,
+      deliveredAt: null,
       createdAt: now,
     })),
     (data) => prisma.notification.createMany({ data }),
     (data) => prisma.notification.create({ data }),
   );
-  pushSync(householdId, { userIds: [...new Set(fresh.map(([, a]) => a.supervisorId))] }, 'reminder');
+  const ringing = [...fresh.filter(([key]) => !rang.has(key)).map(([key]) => key), ...late];
+  if (ringing.length === 0) return;
+  pushSync(householdId, { userIds: [...new Set(ringing.map((key) => wanted.get(key)!.supervisorId))] }, 'reminder');
 }

@@ -780,6 +780,8 @@ export interface NotificationDTO {
   subjectType: string | null;
   subjectId: string | null;
   read: boolean;
+  /** It came back within a day of ringing: shown in the bell, but phones don't alert for it. */
+  quiet: boolean;
   createdAt: string;
 }
 

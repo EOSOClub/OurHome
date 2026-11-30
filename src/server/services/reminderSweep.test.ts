@@ -23,6 +23,7 @@ const admin = { isFeatureEnabled: vi.fn(async () => true) };
 vi.mock('@/server/services/serverAdminService', () => admin);
 vi.mock('@/server/services/phoneStatusService', () => ({ refreshPhoneAlerts: step('alerts') }));
 vi.mock('@/server/services/pushService', () => ({ forgetStaleDevices: vi.fn(async () => undefined) }));
+vi.mock('@/server/services/alertRingService', () => ({ forgetOldRings: vi.fn(async () => 0) }));
 
 const { runReminderSweep } = await import('./reminderSweep');
 

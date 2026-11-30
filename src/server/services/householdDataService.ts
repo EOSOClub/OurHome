@@ -40,6 +40,7 @@ export const HOUSEHOLD_MODELS = [
   'InventoryItem',
   'Purchase',
   'Notification',
+  'AlertRing',
   'PaperlessSync',
   'PaperlessConnection',
   'InboxSync',
@@ -306,6 +307,7 @@ export async function deleteHousehold(adminId: string, householdId: string, conf
       count('InboxConnection', await tx.inboxConnection.deleteMany({ where }));
       count('InboxChange', await tx.inboxChange.deleteMany({ where }));
       count('PushDevice', await tx.pushDevice.deleteMany({ where }));
+      count('AlertRing', await tx.alertRing.deleteMany({ where }));
       count('Category', await tx.category.deleteMany({ where }));
       count('Room', await tx.room.deleteMany({ where }));
       count('Floor', await tx.floor.deleteMany({ where }));

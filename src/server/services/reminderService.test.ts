@@ -9,6 +9,7 @@ import {
   buildReminders,
   buildTrialReminders,
   reminderRecipients,
+  ringKey,
   selectNewReminders,
   withManagers,
   type BillLike,
@@ -237,6 +238,25 @@ describe('buildInventoryReminders', () => {
     );
     expect(out).toHaveLength(1);
     expect(out[0].type).toBe('low_inventory');
+  });
+
+  it('an item moving between "low" and "running out" is one ring, not two', () => {
+    const soon = iso('2026-06-25T00:00:00.000Z');
+    const [low] = buildInventoryReminders([item({ id: 'w', isLow: true, predictedDepletionAt: soon })], NOW);
+    const [runningOut] = buildInventoryReminders([item({ id: 'w', isLow: false, predictedDepletionAt: soon })], NOW);
+    // Different rows in the bell...
+    expect(low.dedupeKey).not.toBe(runningOut.dedupeKey);
+    // ...remembered as the same ring, so the swap doesn't alert again that day.
+    expect(ringKey(low)).toBe('stock:w');
+    expect(ringKey(runningOut)).toBe('stock:w');
+  });
+
+  it('every other reminder is remembered under its own key', () => {
+    const [bill] = buildBillReminders(
+      [{ id: 'b1', name: 'Power', dueDate: iso('2026-06-16T00:00:00.000Z'), status: 'unpaid', assignedUserId: null, createdById: null }],
+      NOW,
+    );
+    expect(ringKey(bill)).toBe(bill.dedupeKey);
   });
 });
 

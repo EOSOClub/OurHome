@@ -17,6 +17,12 @@ const prisma = {
     deleteMany: vi.fn(),
   },
   shoppingList: { findMany: vi.fn(async (): Promise<unknown[]> => []) },
+  alertRing: {
+    findMany: vi.fn<(args: { where: Record<string, unknown> }) => Promise<{ key: string }[]>>(async () => []),
+    upsert: vi.fn<(args: { where: { householdId_key: { householdId: string; key: string } } }) => Promise<unknown>>(
+      async () => ({}),
+    ),
+  },
 };
 vi.mock('@/server/db/prisma', () => ({ prisma }));
 const liveChecks = { closeExpiredLiveChecks: vi.fn(), endLiveChecksOn: vi.fn() };
@@ -102,6 +108,35 @@ describe('reportPresence', () => {
       placeId: costco.id,
       lat: 41.9,
     });
+  });
+
+  it('reminds once per store every few hours, however often they arrive', async () => {
+    // The first arrival is remembered for this person at this store.
+    await reportPresence('h1', 'u1', arrive(), now);
+    const ring = `store:${costco.id}:u1`;
+    expect(prisma.alertRing.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { householdId_key: { householdId: 'h1', key: ring } }, update: { rangAt: now } }),
+    );
+
+    // Back at the store an hour later (they left in between): presence yes, reminder no.
+    vi.clearAllMocks();
+    prisma.alertRing.findMany.mockResolvedValueOnce([{ key: ring }]);
+    const again = await reportPresence('h1', 'u1', arrive(), now);
+    expect(again.reminder).toBeNull();
+    expect(prisma.memberLocation.upsert).toHaveBeenCalled();
+    expect(prisma.alertRing.upsert).not.toHaveBeenCalled();
+    // Only rings of the last 4 hours count.
+    expect(prisma.alertRing.findMany.mock.calls[0][0].where).toMatchObject({
+      householdId: 'h1',
+      key: { in: [ring] },
+      rangAt: { gt: minutesAgo(240) },
+    });
+  });
+
+  it('does not count a visit with nothing to buy as a reminder', async () => {
+    prisma.shoppingList.findMany.mockResolvedValue([{ id: 'groceries', name: 'Groceries', _count: { items: 0 } }]);
+    await reportPresence('h1', 'u1', arrive(), now);
+    expect(prisma.alertRing.upsert).not.toHaveBeenCalled();
   });
 
   it('updates presence but does not remind for a late report', async () => {

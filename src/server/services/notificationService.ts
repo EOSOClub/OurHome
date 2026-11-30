@@ -11,6 +11,7 @@ import { getHouseholdFeatures } from '@/server/services/serverAdminService';
 import { hiddenSubjectTypes } from '@/lib/features';
 import { NOTIFICATION_TYPES, type NotificationType } from '@/lib/enums';
 import { pushSync } from '@/server/services/pushService';
+import { markDelivered } from '@/server/services/alertRingService';
 
 /**
  * Matches notifications [userId] hasn't read. Read state is per person
@@ -96,6 +97,7 @@ export function notificationToDTO(n: Notification, userId: string): Notification
     subjectType: n.subjectType,
     subjectId: n.subjectId,
     read: n.readAt != null || n.readByUserIds.includes(userId),
+    quiet: n.quiet === true,
     createdAt: n.createdAt.toISOString(),
   };
 }
@@ -133,6 +135,17 @@ export async function listNotifications(
   ]);
 
   const hasMore = rows.length > query.limit;
+  // These just reached this member (their bell, or their phone's check), so
+  // the ones whose ring is remembered count as rung from now. Not a quiet
+  // one: it's listed without alerting. Best effort: the list still goes out.
+  const heard = rows
+    .slice(0, query.limit)
+    .filter((n) => n.ringKey != null && n.deliveredAt == null && n.quiet !== true);
+  if (heard.length > 0) {
+    await markDelivered(householdId, heard, new Date()).catch((err) => {
+      console.warn(`[notifications] household ${householdId}: couldn't note what was delivered:`, err);
+    });
+  }
   return {
     items: rows.slice(0, query.limit).map((n) => notificationToDTO(n, userId)),
     unreadCount,

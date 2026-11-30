@@ -1375,6 +1375,18 @@ model Notification {
   // Legacy household-wide read flag: rows read before per-person read state
   // stay read for everyone. No longer written.
   readAt      DateTime?
+  // true = it came back within a day of ringing (AlertRing), so it's in the
+  // bell but phones don't alert for it and no email goes out. null on rows
+  // from before this existed: they alert as before.
+  quiet       Boolean?
+  // Set on rows whose ring is remembered (AlertRing.key): generated reminders
+  // and the phone alerts that come and go by themselves. null = rings every time.
+  ringKey     String?
+  // When it first reached someone it's for while it could ring: listed for
+  // them (the bell, or their phone's check) or emailed. That is the moment
+  // its ring is remembered, so one that went away before anybody got it
+  // rings in full when it comes back.
+  deliveredAt DateTime?
   createdAt   DateTime  @default(now())
 
   household Household @relation(fields: [householdId], references: [id], onDelete: Cascade)
@@ -1382,6 +1394,25 @@ model Notification {
 
   @@unique([householdId, dedupeKey])
   @@index([householdId, userId])
+}
+
+// When something last rang (alertRingService): a phone alert or a reminder
+// (from the moment it reached someone, Notification.deliveredAt), or a
+// store's arrival reminder. A
+// Notification row is deleted when its cause clears, so the memory of having
+// rung can't live on it. Rows are dropped by the sweep once they're a day old.
+// Plain householdId, no relation: deleted with the household by the explicit
+// list in householdDataService. Not exported.
+model AlertRing {
+  id          String   @id @default(cuid()) @map("_id")
+  householdId String
+  // What rang: a Notification.dedupeKey, "stock:<itemId>" (an item's low and
+  // running-out reminders share one), or "store:<placeId>:<userId>".
+  key         String
+  rangAt      DateTime
+
+  @@unique([householdId, key])
+  @@index([rangAt])
 }
 
 // Progress of the Paperless-ngx bill import (paperlessSync), one per household.

@@ -13,11 +13,18 @@ const prisma = {
     findUnique: vi.fn(async (): Promise<unknown> => null),
   },
   notification: {
-    findMany: vi.fn(async (): Promise<{ id: string; dedupeKey: string | null }[]> => []),
+    findMany: vi.fn(async (): Promise<{ id: string; dedupeKey: string | null; quiet?: boolean | null }[]> => []),
     findFirst: vi.fn(async (): Promise<unknown> => null),
     deleteMany: vi.fn(),
+    updateMany: vi.fn(),
     createMany: vi.fn(),
     create: vi.fn(),
+  },
+  alertRing: {
+    findMany: vi.fn<(args: { where: { rangAt: { gt: Date } } }) => Promise<{ key: string }[]>>(async () => []),
+    upsert: vi.fn<(args: { where: { householdId_key: { householdId: string; key: string } } }) => Promise<unknown>>(
+      async () => ({}),
+    ),
   },
 };
 const { Prisma } = await import('@prisma/client');
@@ -88,6 +95,80 @@ describe('phone alerts', () => {
     ]);
     expect(rows[0]).toMatchObject({ type: 'phone_alert', subjectType: 'phone', subjectId: 'mia' });
     expect(push.pushSync).toHaveBeenCalledWith(H, { userIds: ['alex', 'sam'] }, 'reminder');
+  });
+
+  it('a problem that comes and goes by itself rings each supervisor once a day', async () => {
+    prisma.phoneStatus.findMany.mockResolvedValue([{ userId: 'mia', lastSeenAt: hoursAgo(9), locationAlways: true, deviceName: null }]);
+    // It rings for both, written with what the ring is remembered under. The
+    // ring itself is remembered when the alert reaches them (notificationService).
+    await refreshPhoneAlerts(H, now);
+    expect(
+      prisma.notification.createMany.mock.calls[0][0].data.map(
+        (r: { quiet: boolean; ringKey: string | null; deliveredAt: Date | null }) => [r.quiet, r.ringKey, r.deliveredAt],
+      ),
+    ).toEqual([
+      [false, 'phone:quiet:mia:alex', null],
+      [false, 'phone:quiet:mia:sam', null],
+    ]);
+    expect(prisma.alertRing.upsert).not.toHaveBeenCalled();
+
+    // The phone came back (rows gone) and went quiet again the same day;
+    // Alex was told earlier, Sam's ring is older than a day.
+    vi.clearAllMocks();
+    prisma.alertRing.findMany.mockResolvedValueOnce([{ key: 'phone:quiet:mia:alex' }]);
+    await refreshPhoneAlerts(H, now);
+    expect(prisma.alertRing.findMany.mock.calls[0][0].where.rangAt.gt).toEqual(hoursAgo(24));
+    const rows = prisma.notification.createMany.mock.calls[0][0].data;
+    expect(rows.map((r: { userId: string; quiet: boolean }) => [r.userId, r.quiet])).toEqual([
+      ['alex', true],
+      ['sam', false],
+    ]);
+    expect(push.pushSync).toHaveBeenCalledWith(H, { userIds: ['sam'] }, 'reminder');
+  });
+
+  it('wakes nobody when every new alert already rang today', async () => {
+    prisma.phoneStatus.findMany.mockResolvedValue([{ userId: 'mia', lastSeenAt: hoursAgo(9), locationAlways: true, deviceName: null }]);
+    prisma.alertRing.findMany.mockResolvedValueOnce([{ key: 'phone:quiet:mia:alex' }, { key: 'phone:quiet:mia:sam' }]);
+    await refreshPhoneAlerts(H, now);
+    expect(prisma.notification.createMany).toHaveBeenCalledTimes(1);
+    expect(push.pushSync).not.toHaveBeenCalled();
+  });
+
+  it('an alert that came back quietly and is still there a day after its ring rings then', async () => {
+    // Quiet for a moment this morning (rang), back, then gone since the afternoon.
+    prisma.phoneStatus.findMany.mockResolvedValue([{ userId: 'mia', lastSeenAt: hoursAgo(9), locationAlways: true, deviceName: null }]);
+    prisma.notification.findMany.mockResolvedValue([
+      { id: 'n1', dedupeKey: 'phone:quiet:mia:alex', quiet: true },
+      { id: 'n2', dedupeKey: 'phone:quiet:mia:sam', quiet: false },
+    ]);
+    // Inside the day: nothing happens.
+    prisma.alertRing.findMany.mockResolvedValueOnce([{ key: 'phone:quiet:mia:alex' }]);
+    await refreshPhoneAlerts(H, now);
+    expect(prisma.notification.updateMany).not.toHaveBeenCalled();
+    expect(push.pushSync).not.toHaveBeenCalled();
+
+    // The day is up and the phone is still gone: Alex is told after all.
+    await refreshPhoneAlerts(H, now);
+    expect(prisma.notification.updateMany).toHaveBeenCalledWith({
+      where: { householdId: H, dedupeKey: { in: ['phone:quiet:mia:alex'] } },
+      data: { quiet: false },
+    });
+    expect(prisma.notification.createMany).not.toHaveBeenCalled();
+    expect(push.pushSync).toHaveBeenCalledWith(H, { userIds: ['alex'] }, 'reminder');
+  });
+
+  it('something done on the phone rings every time, however lately it rang', async () => {
+    prisma.supervision.findMany.mockResolvedValue([link('alex')]);
+    prisma.phoneStatus.findMany.mockResolvedValue([{ userId: 'mia', lastSeenAt: hoursAgo(1), locationAlways: false, deviceName: null }]);
+    // Even a remembered ring would not count. There is none: with no ringKey
+    // on the row, its ring is never remembered.
+    prisma.alertRing.findMany.mockResolvedValue([{ key: 'phone:location_off:mia:alex' }]);
+    await refreshPhoneAlerts(H, now);
+    prisma.alertRing.findMany.mockResolvedValue([]);
+    expect(prisma.notification.createMany.mock.calls[0][0].data).toMatchObject([
+      { dedupeKey: 'phone:location_off:mia:alex', quiet: false, ringKey: null },
+    ]);
+    expect(push.pushSync).toHaveBeenCalledWith(H, { userIds: ['alex'] }, 'reminder');
   });
 
   it('does not alert again while the alert is still there, read or not', async () => {

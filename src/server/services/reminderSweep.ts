@@ -8,6 +8,7 @@ import { announceAppRelease } from '@/server/services/appReleaseService';
 import { isFeatureEnabled } from '@/server/services/serverAdminService';
 import { refreshPhoneAlerts } from '@/server/services/phoneStatusService';
 import { forgetStaleDevices } from '@/server/services/pushService';
+import { forgetOldRings } from '@/server/services/alertRingService';
 
 // One reminder sweep over every household. Runs every 15 minutes inside the
 // production server (startReminderSchedule, from src/instrumentation.ts) and on
@@ -32,6 +33,11 @@ export async function runReminderSweep(): Promise<{ households: number }> {
   // Phones that stopped re-registering their push token (the app does daily).
   await forgetStaleDevices().catch((err) => {
     console.warn('[push] forgetting stale devices failed; retrying next sweep:', err instanceof Error ? err.message : err);
+  });
+
+  // The memory of what rang is only needed for a day (alertRingService).
+  await forgetOldRings().catch((err) => {
+    console.warn('[reminders] forgetting old rings failed; retrying next sweep:', err instanceof Error ? err.message : err);
   });
 
   // Turned-off households are left alone (no rollovers, reminders or email).

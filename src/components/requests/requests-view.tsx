@@ -29,7 +29,9 @@ import {
   MEDIA_TYPES,
   MEDIA_TYPE_LABELS,
   MEDIA_STATUS_LABELS,
+  MEDIA_STATUS_SECTION_LABELS,
   MEDIA_TYPE_SECTION_LABELS,
+  REQUEST_STATUSES,
   REQUEST_CATEGORY_LABELS,
   type MediaType,
   type RequestCategory,
@@ -365,6 +367,25 @@ export function RequestsView({
     />
   );
 
+  // Movies, TV shows and Problems each split into waiting, accepted, added
+  // (fixed, for a problem) and declined; a group with nothing in it isn't shown.
+  const mediaByStatus = (list: RequestDTO[], mod: RequestModuleView, problems = false) =>
+    REQUEST_STATUSES.map((status) => {
+      const group = list.filter((r) => mediaStatusOf(r) === status);
+      if (group.length === 0) return null;
+      return (
+        <StatusGroup
+          key={status}
+          label={problems && status === 'completed' ? 'Fixed' : MEDIA_STATUS_SECTION_LABELS[status]}
+          count={group.length}
+        >
+          <ul className="divide-y divide-border rounded-lg border border-border">
+            {group.map((r) => mediaRow(r, mod))}
+          </ul>
+        </StatusGroup>
+      );
+    });
+
   const decisionRow = (r: RequestDTO, mod: RequestModuleView) => (
     <DecisionRow
       key={r.id}
@@ -506,27 +527,18 @@ export function RequestsView({
         <CategorySection category="media" label={mediaModule.label} count={media.length}>
           {mediaIssues.length > 0 ? (
             <SectionGroup label="Problems" count={mediaIssues.length} icon={TriangleAlert}>
-              <ul className="divide-y divide-border rounded-lg border border-border">
-                {mediaIssues.map((r) => mediaRow(r, mediaModule))}
-              </ul>
+              {mediaByStatus(mediaIssues, mediaModule, true)}
             </SectionGroup>
           ) : null}
           {MEDIA_TYPES.map((type) => {
             const items = media.filter((r) => r.mediaType === type && !r.issue);
-            // A kind the head stopped offering still shows while it has requests.
-            if (items.length === 0 && !mediaModule.mediaTypes.includes(type)) return null;
+            // Nothing of this kind: no heading for it. (A kind the head
+            // stopped offering still shows while it has requests.)
+            if (items.length === 0) return null;
             const Icon = MEDIA_ICONS[type];
             return (
               <SectionGroup key={type} label={MEDIA_TYPE_SECTION_LABELS[type]} count={items.length} icon={Icon}>
-                {items.length === 0 ? (
-                  <p className="text-sm text-muted-foreground">
-                    No {MEDIA_TYPE_SECTION_LABELS[type].toLowerCase()} requested yet.
-                  </p>
-                ) : (
-                  <ul className="divide-y divide-border rounded-lg border border-border">
-                    {items.map((r) => mediaRow(r, mediaModule))}
-                  </ul>
-                )}
+                {mediaByStatus(items, mediaModule)}
               </SectionGroup>
             );
           })}
@@ -675,6 +687,41 @@ function SectionGroup({
           <span className="font-normal normal-case">({count})</span>
         </button>
       </h3>
+      {open ? children : null}
+    </div>
+  );
+}
+
+/**
+ * A media request's status for grouping: one from before statuses existed has
+ * none and is still waiting, and so is anything unknown, so no request can
+ * drop out of every group.
+ */
+function mediaStatusOf(r: RequestDTO): RequestStatus {
+  return REQUEST_STATUSES.includes(r.status as RequestStatus) ? (r.status as RequestStatus) : 'pending';
+}
+
+/**
+ * A status inside a group of media (Waiting for acceptance, Accepted, Added,
+ * Declined), one step in from its Movies / TV shows / Problems heading and
+ * folded away by its own.
+ */
+function StatusGroup({ label, count, children }: { label: string; count: number; children: ReactNode }) {
+  const [open, setOpen] = useState(true);
+  return (
+    <div className="space-y-2 pl-6">
+      <h4 className="text-sm font-medium text-muted-foreground">
+        <button
+          type="button"
+          aria-expanded={open}
+          onClick={() => setOpen((o) => !o)}
+          className="flex items-center gap-2 text-left hover:text-foreground"
+        >
+          <ChevronDown className={cn('size-4 shrink-0 transition-transform', !open && '-rotate-90')} />
+          {label}
+          <span className="font-normal">({count})</span>
+        </button>
+      </h4>
       {open ? children : null}
     </div>
   );

@@ -208,6 +208,17 @@ export const MEDIA_STATUS_LABELS: Record<RequestStatus, string> = {
   declined: 'Declined',
 };
 
+/**
+ * Group headers inside Movies, TV shows and Problems on the Requests page, in
+ * the order shown. A problem's "completed" group reads "Fixed" instead.
+ */
+export const MEDIA_STATUS_SECTION_LABELS: Record<RequestStatus, string> = {
+  pending: 'Waiting for acceptance',
+  accepted: 'Accepted',
+  completed: 'Added',
+  declined: 'Declined',
+};
+
 // Purchase and Permission are yes-or-no: whoever decides approves them (which
 // completes them) or declines them.
 export const DECISION_STATUS_LABELS: Record<RequestStatus, string> = {

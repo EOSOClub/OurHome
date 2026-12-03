@@ -1613,8 +1613,10 @@ function PauseNotice({ pause, what }: { pause: RequestPauseView; what: string })
  * member may ask for, the kinds of media, who may be asked and who is picked to
  * start with. A request being edited keeps its own kind and person even if the
  * head has since stopped offering them.
+ * Not exported: this file is the Requests page's entry into the browser, so
+ * an exported component here can't take functions as props.
  */
-export function RequestForm({
+function RequestForm({
   initial,
   modules,
   members,

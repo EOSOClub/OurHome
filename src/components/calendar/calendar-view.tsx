@@ -51,7 +51,7 @@ import {
 import { ALL_DAY_REMINDERS, TIMED_REMINDERS } from '@/lib/validation/calendar';
 import { MONTHS, MonthPicker } from '@/components/calendar/month-picker';
 import { gridDayKey, monthGridBounds } from '@/components/calendar/month-grid';
-import { BillDialog } from '@/components/bills/bills-view';
+import { BillDialog } from '@/components/bills/bill-dialog';
 import {
   KIND_ICONS,
   KIND_LABELS,

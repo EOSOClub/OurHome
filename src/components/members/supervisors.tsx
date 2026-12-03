@@ -1,5 +1,3 @@
-'use client';
-
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Loader2 } from 'lucide-react';
 import type { SupervisionDTO } from '@/lib/types';

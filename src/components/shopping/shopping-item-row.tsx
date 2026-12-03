@@ -1,5 +1,3 @@
-'use client';
-
 import type * as React from 'react';
 import { useState, type CSSProperties } from 'react';
 import { Check, ExternalLink, Loader2, Pencil, Repeat, Trash2 } from 'lucide-react';

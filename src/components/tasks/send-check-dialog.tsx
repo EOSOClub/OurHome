@@ -1,5 +1,3 @@
-'use client';
-
 import { useId, useRef, useState } from 'react';
 import { Camera, Loader2, RotateCcw, Trash2 } from 'lucide-react';
 import type { TaskDTO } from '@/lib/types';

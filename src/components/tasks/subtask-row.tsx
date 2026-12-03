@@ -1,5 +1,3 @@
-'use client';
-
 import { useState } from 'react';
 import { Check, ChevronDown, ChevronUp, Pencil, Repeat, X } from 'lucide-react';
 import type { SubtaskDTO } from '@/lib/types';

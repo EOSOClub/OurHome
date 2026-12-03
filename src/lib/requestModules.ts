@@ -18,12 +18,21 @@
 // missing field means its default, so a household that never opened the card
 // (or a module added later) works the way requests always did.
 //
+// Pauses: the head can pause new requests of one kind (Movies, TV shows, or a
+// whole other module) for a while, with a message, e.g. "Storage is full".
+// "warn" shows the message on the form and still takes the request; "closed"
+// shows it and takes nothing. An optional last day lifts it by itself. Media
+// problem reports are never paused, and requests already made are untouched.
+//
 // Pure: shared by the server (services, routes) and the client (forms, card).
 
 import { z } from 'zod';
 import { recordId } from '@/lib/validation/ids';
+import { dateKey, formatDate } from '@/lib/format';
 import {
   MEDIA_TYPES,
+  MEDIA_TYPE_LABELS,
+  MEDIA_TYPE_SECTION_LABELS,
   REQUEST_CATEGORIES,
   REQUEST_CATEGORY_LABELS,
   USER_ROLES,
@@ -55,7 +64,34 @@ export const REQUEST_MODULE_DESCRIPTIONS: Record<RequestCategory, string> = {
 /** Modules that are always yes or no: declining is built in, not a switch. */
 export const DECISION_MODULES: readonly RequestCategory[] = ['purchase', 'permission'];
 
-export const REQUEST_MODULE_LIMITS = { label: 40, note: 300 } as const;
+export const REQUEST_MODULE_LIMITS = { label: 40, note: 300, pauseMessage: 300 } as const;
+
+/** What can be paused: each kind of media on its own, every other module whole. */
+export const PAUSE_TARGETS = ['movie', 'tv', 'maintenance', 'purchase', 'permission'] as const;
+export type PauseTarget = (typeof PAUSE_TARGETS)[number];
+
+/** warn: the message shows and the request still goes in. closed: nothing goes in. */
+export const PAUSE_MODES = ['warn', 'closed'] as const;
+export type PauseMode = (typeof PAUSE_MODES)[number];
+
+/** The pause targets inside each module, in the order the card shows them. */
+export const MODULE_PAUSE_TARGETS: Record<RequestCategory, readonly PauseTarget[]> = {
+  media: MEDIA_TYPES,
+  maintenance: ['maintenance'],
+  purchase: ['purchase'],
+  permission: ['permission'],
+};
+
+export interface RequestPause {
+  mode: PauseMode;
+  /** Why, shown to whoever picks this kind. */
+  message: string;
+  /** The last day it applies ("YYYY-MM-DD", household zone); null = until the head lifts it. */
+  until: string | null;
+}
+
+/** One pause per target; null = open. */
+export type RequestPauses = Record<PauseTarget, RequestPause | null>;
 
 /** Every module has these. */
 export interface CommonModuleSettings {
@@ -104,6 +140,8 @@ export interface RequestModuleSettings {
   maintenance: MaintenanceModuleSettings;
   purchase: DecisionModuleSettings;
   permission: DecisionModuleSettings;
+  /** Kept beside the modules, not in them, so a save without it keeps what's stored. */
+  pauses: RequestPauses;
 }
 
 const COMMON_DEFAULTS: CommonModuleSettings = {
@@ -140,6 +178,7 @@ export const DEFAULT_REQUEST_MODULES: RequestModuleSettings = {
   },
   purchase: DECISION_DEFAULTS,
   permission: { ...DECISION_DEFAULTS, askRoles: ['teen', 'child'] },
+  pauses: { movie: null, tv: null, maintenance: null, purchase: null, permission: null },
 };
 
 // --- Validation ---------------------------------------------------------------
@@ -201,16 +240,46 @@ export const decisionModuleSchema = commonSchema.extend(approveSchema.shape).ext
   allowDecline: z.literal(true),
 });
 
+export const requestPauseSchema = z.object({
+  mode: z.enum(PAUSE_MODES),
+  message: z
+    .string()
+    .trim()
+    .min(1, 'Say why, so people know.')
+    .max(REQUEST_MODULE_LIMITS.pauseMessage),
+  until: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, 'Pick a date, or leave it empty.')
+    // A real day: "2026-02-30" passes the pattern but no calendar.
+    .refine((s) => {
+      const d = new Date(`${s}T00:00:00Z`);
+      return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
+    }, 'Pick a date, or leave it empty.')
+    .nullable(),
+});
+
+const pauseField = requestPauseSchema.nullable().default(null);
+
+export const requestPausesSchema = z.object({
+  movie: pauseField,
+  tv: pauseField,
+  maintenance: pauseField,
+  purchase: pauseField,
+  permission: pauseField,
+});
+
 /**
  * What the Settings card sends: every module, every field. App builds from
- * before Purchase and Permission send only media and maintenance; the service
- * keeps the stored settings of a module that isn't sent.
+ * before Purchase and Permission send only media and maintenance, and builds
+ * from before pauses send none; the service keeps the stored settings of
+ * whatever isn't sent.
  */
 export const requestModulesSchema = z.object({
   media: mediaModuleSchema,
   maintenance: maintenanceModuleSchema,
   purchase: decisionModuleSchema.optional(),
   permission: decisionModuleSchema.optional(),
+  pauses: requestPausesSchema.nullish(),
 });
 
 export type RequestModulesInput = z.infer<typeof requestModulesSchema>;
@@ -233,6 +302,17 @@ function readModule<T extends object>(defaults: T, saved: unknown, schema: z.Zod
   return merged;
 }
 
+/** Stored pauses, one by one: one that's no longer valid is open, the rest stay. */
+function readPauses(saved: unknown): RequestPauses {
+  const pauses = { ...DEFAULT_REQUEST_MODULES.pauses };
+  if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return pauses;
+  for (const target of PAUSE_TARGETS) {
+    const parsed = requestPauseSchema.safeParse((saved as Record<string, unknown>)[target]);
+    if (parsed.success) pauses[target] = parsed.data;
+  }
+  return pauses;
+}
+
 /** The stored JSON text → every module's settings (null or unreadable: defaults). */
 export function parseRequestModules(raw: string | null | undefined): RequestModuleSettings {
   let stored: Record<string, unknown> = {};
@@ -249,6 +329,7 @@ export function parseRequestModules(raw: string | null | undefined): RequestModu
     maintenance: readModule(DEFAULT_REQUEST_MODULES.maintenance, stored.maintenance, maintenanceModuleSchema),
     purchase: readModule(DEFAULT_REQUEST_MODULES.purchase, stored.purchase, decisionModuleSchema),
     permission: readModule(DEFAULT_REQUEST_MODULES.permission, stored.permission, decisionModuleSchema),
+    pauses: readPauses(stored.pauses),
   };
 }
 
@@ -334,6 +415,56 @@ export function assigneeChoices(settings: MaintenanceModuleSettings, memberIds: 
   return chosen.length > 0 ? chosen : [...memberIds];
 }
 
+// --- Pauses -----------------------------------------------------------------
+
+/**
+ * What a request would be paused under: its kind of media for a new movie or
+ * show, its module otherwise. A media problem report is never paused (null).
+ */
+export function pauseTarget(r: {
+  category: string;
+  mediaType?: string | null;
+  issue?: boolean | null;
+}): PauseTarget | null {
+  if (r.category === 'media') {
+    if (r.issue) return null;
+    return (MEDIA_TYPES as readonly string[]).includes(r.mediaType ?? '') ? (r.mediaType as MediaType) : null;
+  }
+  return (PAUSE_TARGETS as readonly string[]).includes(r.category) ? (r.category as PauseTarget) : null;
+}
+
+/** Whether a pause applies on `today` ("YYYY-MM-DD", household zone): it has no last day, or that day hasn't passed. */
+export function pauseApplies(pause: RequestPause | null, today: string): pause is RequestPause {
+  return pause !== null && (pause.until === null || today <= pause.until);
+}
+
+/** The pause on a target that applies today, or null. */
+export function activePause(settings: RequestModuleSettings, target: PauseTarget | null, today: string): RequestPause | null {
+  if (!target) return null;
+  const pause = settings.pauses[target];
+  return pauseApplies(pause, today) ? pause : null;
+}
+
+/** "Movie", "TV show", or the module's name: for "… requests are closed". */
+export function pauseTargetLabel(settings: RequestModuleSettings, target: PauseTarget): string {
+  return target === 'movie' || target === 'tv' ? MEDIA_TYPE_LABELS[target] : moduleLabel(settings, target);
+}
+
+/** "Movies", "TV shows", or the module's name: headings on the Settings card. */
+export function pauseTargetHeading(settings: RequestModuleSettings, target: PauseTarget): string {
+  return target === 'movie' || target === 'tv' ? MEDIA_TYPE_SECTION_LABELS[target] : moduleLabel(settings, target);
+}
+
+/** What the server says when it refuses a request because its kind is closed. */
+export function closedMessage(settings: RequestModuleSettings, target: PauseTarget, pause: RequestPause): string {
+  return `${pauseTargetLabel(settings, target)} requests are closed for now: ${pause.message}`;
+}
+
+/** A last day for people to read, e.g. "Dec 10, 2026". */
+export function formatPauseUntil(until: string): string {
+  return formatDate(`${until}T12:00:00Z`, 'UTC');
+}
+
 /**
  * One module as a member sees it: what the form offers them and what they
  * handle. The Requests page and the Android app draw from this
@@ -373,12 +504,23 @@ export interface RequestModuleView {
   defaultAssigneeId: string | null;
   /** Assign workflow: accepting needs a done-by date. */
   requireDueDate: boolean;
+  /**
+   * The pauses on this module that apply today: media's per kind (offered
+   * kinds only), any other module's on itself. Empty when it's open.
+   */
+  pauses: RequestPauseView[];
+}
+
+export interface RequestPauseView extends RequestPause {
+  target: PauseTarget;
 }
 
 /**
  * `supervisors`: each supervised member's supervisors (for bySupervisors).
  * `shoppingLists`: the lists the viewer may add to (Purchase), empty when they
  * can't add to shopping.
+ * `today`: "YYYY-MM-DD" in the household's zone, for pauses with a last day
+ * (default: today where this runs).
  */
 export function moduleViews(
   settings: RequestModuleSettings,
@@ -388,9 +530,18 @@ export function moduleViews(
   extra: {
     supervisors?: ReadonlyMap<string, readonly string[]>;
     shoppingLists?: { id: string; name: string }[];
+    today?: string;
   } = {},
 ): RequestModuleView[] {
   const members = new Set(memberIds);
+  const today = extra.today ?? dateKey(new Date());
+  const pausesOf = (id: RequestCategory): RequestPauseView[] =>
+    MODULE_PAUSE_TARGETS[id]
+      .filter((t) => id !== 'media' || (settings.media.mediaTypes as readonly string[]).includes(t))
+      .flatMap((target) => {
+        const pause = activePause(settings, target, today);
+        return pause ? [{ target, ...pause }] : [];
+      });
   // Members with at least one supervisor still here, and which of them the viewer supervises.
   const supervisedIds: string[] = [];
   const supervisingIds: string[] = [];
@@ -419,6 +570,7 @@ export function moduleViews(
       label: moduleLabel(settings, id),
       note: settings[id].note,
       canAsk: access.create && roleMayAsk(settings[id], viewer.role),
+      pauses: pausesOf(id),
     };
     if (id === 'maintenance') {
       const m = settings.maintenance;

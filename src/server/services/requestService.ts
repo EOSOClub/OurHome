@@ -21,6 +21,7 @@ import {
 import {
   getRequestModules,
   householdMemberIds,
+  householdToday,
   supervisorsByMember,
 } from '@/server/services/requestModuleService';
 import { createPreparedShoppingItem, prepareShoppingItem } from '@/server/services/shoppingService';
@@ -28,13 +29,17 @@ import { isFeatureEnabled } from '@/server/services/serverAdminService';
 import { MEDIA_TYPE_LABELS, type MediaType, type RequestCategory } from '@/lib/enums';
 import {
   DECISION_MODULES,
+  activePause,
   approveSettings,
   assigneeChoices,
+  closedMessage,
   decidesRequest,
   enabledModules,
   isRequestCategory,
   moduleLabel,
+  pauseTarget,
   roleMayAsk,
+  type PauseTarget,
   type RequestModuleSettings,
 } from '@/lib/requestModules';
 import type { RequestDTO } from '@/lib/types';
@@ -337,6 +342,26 @@ function mediaPlace(
   return { season, episode };
 }
 
+/**
+ * Refuses a new request (or one moved to another kind of media) whose kind the
+ * head closed, with the head's message. A "warn" pause lets it through: the
+ * form already showed the message. `current`: an edited request's own kind,
+ * which a pause doesn't affect.
+ */
+async function assertNotClosed(
+  householdId: string,
+  modules: RequestModuleSettings,
+  r: { category: string; mediaType?: string | null; issue?: boolean | null },
+  current: PauseTarget | null = null,
+) {
+  const target = pauseTarget(r);
+  if (!target || target === current || modules.pauses[target]?.mode !== 'closed') return;
+  const pause = activePause(modules, target, await householdToday(householdId));
+  if (pause?.mode === 'closed') {
+    throw new ConflictError(closedMessage(modules, target, pause), r.category === 'media' ? 'mediaType' : 'category');
+  }
+}
+
 /** Media: the kind must be among those the head offers, unless it's the request's own kind already. */
 function assertMediaTypeOffered(modules: RequestModuleSettings, mediaType: MediaType, current: string | null = null) {
   if (mediaType !== current && !modules.media.mediaTypes.includes(mediaType)) {
@@ -399,6 +424,7 @@ export async function createRequest(
   if (!roleMayAsk(modules[category], actor.role)) {
     throw new ForbiddenError(`You can’t make ${moduleLabel(modules, category).toLowerCase()} requests.`, 'category');
   }
+  await assertNotClosed(householdId, modules, input);
 
   let request: RequestWithPeople;
   let message: string;
@@ -593,6 +619,8 @@ export async function updateRequest(
     // A problem report stays one (and a request to add stays that); app
     // builds that don't know about reports send no description, so keep it.
     const issue = existing.issue === true;
+    // Moving it to a kind that's closed counts as asking for that kind.
+    await assertNotClosed(householdId, modules, { category: 'media', mediaType: input.mediaType, issue }, pauseTarget(existing));
     data = {
       mediaType: input.mediaType,
       title: input.title,

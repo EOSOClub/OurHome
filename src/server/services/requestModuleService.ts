@@ -2,6 +2,8 @@ import { prisma } from '@/server/db/prisma';
 import { pushSync } from '@/server/services/pushService';
 import { ConflictError } from '@/server/services/errors';
 import { isFeatureEnabled } from '@/server/services/serverAdminService';
+import { getPointsSettings } from '@/server/services/pointsService';
+import { dateKey } from '@/lib/format';
 import { canBeSupervised, canSupervise } from '@/lib/permissions';
 import type { RequestCategory } from '@/lib/enums';
 import type { RequestDeciding } from '@/lib/requestAttention';
@@ -26,6 +28,11 @@ export async function getRequestModules(householdId: string): Promise<RequestMod
     select: { requestModules: true },
   });
   return parseRequestModules(household?.requestModules);
+}
+
+/** Today ("YYYY-MM-DD") in the household's zone: when a pause's last day has passed. */
+export async function householdToday(householdId: string, now: Date = new Date()): Promise<string> {
+  return dateKey(now, (await getPointsSettings(householdId)).timezone);
 }
 
 /** Ids of everyone in the household, for the modules' people lists. */
@@ -72,6 +79,8 @@ export async function saveRequestModules(
     maintenance: input.maintenance,
     purchase: input.purchase ?? stored.purchase,
     permission: input.permission ?? stored.permission,
+    // App builds from before pauses send none: a pause set on the website stays.
+    pauses: input.pauses ?? stored.pauses,
   };
   const members = new Set(await householdMemberIds(householdId));
   const named: [keyof RequestModuleSettings, string[]][] = [
@@ -144,11 +153,12 @@ export async function getModuleViews(
   access: { create: boolean; approve: boolean },
   shoppingCreate = false,
 ): Promise<RequestModuleView[]> {
-  const [settings, memberIds, supervisors, shoppingOn] = await Promise.all([
+  const [settings, memberIds, supervisors, shoppingOn, today] = await Promise.all([
     getRequestModules(householdId),
     householdMemberIds(householdId),
     supervisorsByMember(householdId),
     shoppingCreate ? isFeatureEnabled(householdId, 'shopping') : false,
+    householdToday(householdId),
   ]);
   const shoppingLists =
     shoppingOn && settings.purchase.enabled
@@ -158,5 +168,5 @@ export async function getModuleViews(
           orderBy: { createdAt: 'asc' },
         })
       : [];
-  return moduleViews(settings, viewer, access, memberIds, { supervisors, shoppingLists });
+  return moduleViews(settings, viewer, access, memberIds, { supervisors, shoppingLists, today });
 }

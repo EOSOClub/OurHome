@@ -13,12 +13,20 @@ import {
   type UserRole,
 } from '@/lib/enums';
 import {
+  PAUSE_TARGETS,
   REQUEST_MODULE_DESCRIPTIONS,
   REQUEST_MODULE_LIMITS,
+  formatPauseUntil,
+  pauseApplies,
   type CommonModuleSettings,
   type DecisionModuleSettings,
+  type PauseTarget,
   type RequestModuleSettings,
+  type RequestPause,
+  type RequestPauses,
 } from '@/lib/requestModules';
+import { dateKey } from '@/lib/format';
+import { useHouseholdZone } from '@/components/household-zone';
 import { apiFetch } from '@/lib/api';
 import { toast } from '@/components/ui/toast';
 import { Badge } from '@/components/ui/badge';
@@ -62,10 +70,110 @@ function Check({
   );
 }
 
-/** Beside a section's title, so a folded section still shows whether it's on, or that it needs fixing before Save. */
-function StateBadge({ enabled, problem }: { enabled: boolean; problem: boolean }) {
+/**
+ * Beside a section's title, so a folded section still shows whether it's on,
+ * paused, or needs fixing before Save.
+ */
+function StateBadge({ enabled, problem, paused = false }: { enabled: boolean; problem: boolean; paused?: boolean }) {
   if (problem) return <Badge variant="destructive">Needs fixing</Badge>;
+  if (enabled && paused) return <Badge variant="warning">Paused</Badge>;
   return enabled ? <Badge variant="success">On</Badge> : <Badge variant="secondary">Off</Badge>;
+}
+
+/** A pause that's set but has no message yet: Save waits for one. */
+function pauseMissingMessage(pause: RequestPause | null): boolean {
+  return pause !== null && pause.message.trim() === '';
+}
+
+/**
+ * One kind's new requests: open, open with a warning on the form, or closed,
+ * with the message people see and an optional last day.
+ */
+function PauseFields({
+  id,
+  label,
+  value,
+  today,
+  onChange,
+}: {
+  id: string;
+  label: string;
+  value: RequestPause | null;
+  /** "YYYY-MM-DD" in the household's zone. */
+  today: string;
+  onChange: (next: RequestPause | null) => void;
+}) {
+  // Its last day has passed ("YYYY-MM-DD" compares as text).
+  const ended = value?.until != null && today > value.until;
+  return (
+    <div className="space-y-3 rounded-md border p-3">
+      <div className="space-y-1.5">
+        <Label htmlFor={`${id}-mode`}>{label}</Label>
+        <Select
+          id={`${id}-mode`}
+          value={value?.mode ?? 'open'}
+          aria-describedby={`${id}-mode-note`}
+          onChange={(e) => {
+            const mode = e.target.value;
+            if (mode === 'warn' || mode === 'closed') onChange({ mode, message: value?.message ?? '', until: value?.until ?? null });
+            else onChange(null);
+          }}
+        >
+          <option value="open">Open</option>
+          <option value="warn">Open, with a message on the form</option>
+          <option value="closed">Closed, with a message</option>
+        </Select>
+        <FieldNote
+          id={`${id}-mode-note`}
+          hint={
+            value === null
+              ? undefined
+              : value.mode === 'warn'
+                ? 'People see your message and can still send. Their request waits like any other.'
+                : 'People see your message instead of the form, and nothing is sent. Problem reports and requests already made are not affected.'
+          }
+        />
+      </div>
+      {value !== null ? (
+        <div className="grid gap-4 sm:grid-cols-2">
+          <div className="space-y-1.5">
+            <Label htmlFor={`${id}-message`}>Message people see</Label>
+            <Input
+              id={`${id}-message`}
+              value={value.message}
+              maxLength={REQUEST_MODULE_LIMITS.pauseMessage}
+              placeholder="e.g. Storage is full, so new ones will have to wait."
+              aria-invalid={pauseMissingMessage(value) || undefined}
+              aria-describedby={`${id}-message-note`}
+              onChange={(e) => onChange({ ...value, message: e.target.value })}
+            />
+            <FieldNote
+              id={`${id}-message-note`}
+              error={pauseMissingMessage(value) ? 'Say why, so people know.' : null}
+            />
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor={`${id}-until`}>Last day (optional)</Label>
+            <Input
+              id={`${id}-until`}
+              type="date"
+              value={value.until ?? ''}
+              aria-describedby={`${id}-until-note`}
+              onChange={(e) => onChange({ ...value, until: e.target.value || null })}
+            />
+            <FieldNote
+              id={`${id}-until-note`}
+              hint={
+                ended
+                  ? `It ended after ${formatPauseUntil(value.until ?? '')}, so it no longer applies. Set it to Open to clear it.`
+                  : 'It lifts by itself after this day. Leave empty to keep it until you change it.'
+              }
+            />
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 /** A list of people to tick, for "chosen people" settings. */
@@ -162,6 +270,9 @@ function DecisionSection({
   chosen,
   onChange,
   onChosenChange,
+  pause,
+  today,
+  onPauseChange,
 }: {
   id: string;
   module: 'purchase' | 'permission';
@@ -170,22 +281,27 @@ function DecisionSection({
   chosen: boolean;
   onChange: (next: DecisionModuleSettings) => void;
   onChosenChange: (chosen: boolean) => void;
+  pause: RequestPause | null;
+  today: string;
+  onPauseChange: (next: RequestPause | null) => void;
 }) {
   const missing = value.enabled && chosen && value.handlerIds.length === 0;
+  const problem = missing || (value.enabled && pauseMissingMessage(pause));
   return (
     <div data-field={module}>
       <SectionCard
         title={REQUEST_CATEGORY_LABELS[module]}
         description={REQUEST_MODULE_DESCRIPTIONS[module]}
-        aside={<StateBadge enabled={value.enabled} problem={missing} />}
+        aside={<StateBadge enabled={value.enabled} problem={problem} paused={pauseApplies(pause, today)} />}
         foldable
-        openWhen={missing}
+        openWhen={problem}
       >
         <div className="space-y-4">
           <Check label="On" checked={value.enabled} onChange={(on) => onChange({ ...value, enabled: on })} />
           {value.enabled ? (
             <>
               <CommonFields id={id} defaultLabel={REQUEST_CATEGORY_LABELS[module]} value={value} onChange={onChange} />
+              <PauseFields id={`${id}-pause`} label="New requests" value={pause} today={today} onChange={onPauseChange} />
               <div className="space-y-2">
                 <Check
                   label="The asker's supervisors decide, when they have any"
@@ -255,6 +371,10 @@ export function RequestTypesCard({
   const [maintenanceChosen, setMaintenanceChosen] = useState(initial.maintenance.assigneeIds.length > 0);
   const [purchaseChosen, setPurchaseChosen] = useState(initial.purchase.handlerIds.length > 0);
   const [permissionChosen, setPermissionChosen] = useState(initial.permission.handlerIds.length > 0);
+  const [pauses, setPauses] = useState<RequestPauses>(initial.pauses);
+  const setPause = (target: PauseTarget) => (next: RequestPause | null) => setPauses((p) => ({ ...p, [target]: next }));
+  const timeZone = useHouseholdZone();
+  const today = dateKey(new Date(), timeZone);
   const fe = useFieldErrors('rt-card');
 
   const handlerIds = mediaChosen ? media.handlerIds : [];
@@ -271,6 +391,18 @@ export function RequestTypesCard({
   const missingDeciders =
     (purchase.enabled && purchaseChosen && purchase.handlerIds.length === 0) ||
     (permission.enabled && permissionChosen && permission.handlerIds.length === 0);
+  // A pause on show without its message holds Save; one in a section that's
+  // hidden (its module off, or a kind of media not offered) is sent as open.
+  const mediaPauseMissing = media.enabled && media.mediaTypes.some((t) => pauseMissingMessage(pauses[t]));
+  const maintenancePauseMissing = maintenance.enabled && pauseMissingMessage(pauses.maintenance);
+  const pauseMissing =
+    mediaPauseMissing ||
+    maintenancePauseMissing ||
+    (purchase.enabled && pauseMissingMessage(pauses.purchase)) ||
+    (permission.enabled && pauseMissingMessage(pauses.permission));
+  const pausesToSend = Object.fromEntries(
+    PAUSE_TARGETS.map((t) => [t, pauseMissingMessage(pauses[t]) ? null : pauses[t]]),
+  ) as RequestPauses;
 
   const save = useMutation({
     mutationFn: () =>
@@ -282,6 +414,7 @@ export function RequestTypesCard({
           maintenance: { ...maintenance, assigneeIds, defaultAssigneeId },
           purchase: { ...purchase, handlerIds: purchaseChosen ? purchase.handlerIds : [] },
           permission: { ...permission, handlerIds: permissionChosen ? permission.handlerIds : [] },
+          pauses: pausesToSend,
         }),
       }),
     onSuccess: (s) => {
@@ -289,6 +422,7 @@ export function RequestTypesCard({
       setMaintenance(s.maintenance);
       setPurchase(s.purchase);
       setPermission(s.permission);
+      setPauses(s.pauses);
       setMediaChosen(s.media.handlerIds.length > 0);
       setMaintenanceChosen(s.maintenance.assigneeIds.length > 0);
       setPurchaseChosen(s.purchase.handlerIds.length > 0);
@@ -312,9 +446,15 @@ export function RequestTypesCard({
           <SectionCard
             title={REQUEST_CATEGORY_LABELS.media}
             description={REQUEST_MODULE_DESCRIPTIONS.media}
-            aside={<StateBadge enabled={media.enabled} problem={missingHandlers || noMediaTypes} />}
+            aside={
+              <StateBadge
+                enabled={media.enabled}
+                problem={missingHandlers || noMediaTypes || mediaPauseMissing}
+                paused={media.mediaTypes.some((t) => pauseApplies(pauses[t], today))}
+              />
+            }
             foldable
-            openWhen={missingHandlers || noMediaTypes}
+            openWhen={missingHandlers || noMediaTypes || mediaPauseMissing}
           >
             <div className="space-y-4">
               <Check label="On" checked={media.enabled} onChange={(on) => setMedia({ ...media, enabled: on })} />
@@ -338,6 +478,16 @@ export function RequestTypesCard({
                       error={noMediaTypes ? 'Pick at least one, or turn Media off.' : null}
                     />
                   </fieldset>
+                  {media.mediaTypes.map((t) => (
+                    <PauseFields
+                      key={t}
+                      id={`rt-media-pause-${t}`}
+                      label={t === 'movie' ? 'New movies' : 'New TV shows'}
+                      value={pauses[t]}
+                      today={today}
+                      onChange={setPause(t)}
+                    />
+                  ))}
                   <div className="space-y-2">
                     <Label htmlFor="rt-media-handlers">Who accepts and adds them</Label>
                     <Select
@@ -376,9 +526,15 @@ export function RequestTypesCard({
           <SectionCard
             title={REQUEST_CATEGORY_LABELS.maintenance}
             description={REQUEST_MODULE_DESCRIPTIONS.maintenance}
-            aside={<StateBadge enabled={maintenance.enabled} problem={missingAssignees} />}
+            aside={
+              <StateBadge
+                enabled={maintenance.enabled}
+                problem={missingAssignees || maintenancePauseMissing}
+                paused={pauseApplies(pauses.maintenance, today)}
+              />
+            }
             foldable
-            openWhen={missingAssignees}
+            openWhen={missingAssignees || maintenancePauseMissing}
           >
             <div className="space-y-4">
               <Check
@@ -393,6 +549,13 @@ export function RequestTypesCard({
                     defaultLabel={REQUEST_CATEGORY_LABELS.maintenance}
                     value={maintenance}
                     onChange={setMaintenance}
+                  />
+                  <PauseFields
+                    id="rt-maintenance-pause"
+                    label="New requests"
+                    value={pauses.maintenance}
+                    today={today}
+                    onChange={setPause('maintenance')}
                   />
                   <div className="space-y-2">
                     <Label htmlFor="rt-maintenance-assignees">Who can be asked</Label>
@@ -459,6 +622,9 @@ export function RequestTypesCard({
           chosen={purchaseChosen}
           onChange={setPurchase}
           onChosenChange={setPurchaseChosen}
+          pause={pauses.purchase}
+          today={today}
+          onPauseChange={setPause('purchase')}
         />
 
         <DecisionSection
@@ -469,6 +635,9 @@ export function RequestTypesCard({
           chosen={permissionChosen}
           onChange={setPermission}
           onChosenChange={setPermissionChosen}
+          pause={pauses.permission}
+          today={today}
+          onPauseChange={setPause('permission')}
         />
 
         <div className="flex justify-end">
@@ -479,7 +648,8 @@ export function RequestTypesCard({
               missingHandlers ||
               missingAssignees ||
               missingDeciders ||
-              noMediaTypes
+              noMediaTypes ||
+              pauseMissing
             }
           >
             {save.isPending ? <Loader2 className="animate-spin" /> : null}

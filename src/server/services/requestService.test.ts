@@ -43,6 +43,7 @@ const modules = {
   getRequestModules: vi.fn(async (): Promise<RequestModuleSettings> => DEFAULT_REQUEST_MODULES),
   householdMemberIds: vi.fn(async () => ['head', 'sam', 'tester', 'alex']),
   supervisorsByMember: vi.fn(async () => new Map<string, string[]>()),
+  householdToday: vi.fn(async () => '2026-12-02'),
 };
 vi.mock('@/server/services/requestModuleService', () => modules);
 const permissions = { getUserAccess: vi.fn(), membersWithAccess: vi.fn(async (): Promise<string[]> => []) };
@@ -594,5 +595,80 @@ describe('accepting maintenance with a done-by date', () => {
     expect(activity.logActivity).toHaveBeenCalledWith(
       expect.objectContaining({ message: 'accepted “Fix the faucet”, done by Nov 21' }),
     );
+  });
+});
+
+describe('a paused kind of request', () => {
+  const SAM = { id: 'sam', role: 'adult' };
+  const FULL = 'Storage is full';
+  const paused = (pauses: Partial<RequestModuleSettings['pauses']>): RequestModuleSettings => ({
+    ...DEFAULT_REQUEST_MODULES,
+    pauses: { ...DEFAULT_REQUEST_MODULES.pauses, ...pauses },
+  });
+  const movie = (extra: Record<string, unknown> = {}) =>
+    createRequest(H, SAM, { category: 'media', mediaType: 'movie', title: 'Dune', year: 2021, ...extra } as never);
+  const MEDIA_ROW = { ...ROW, requesterId: 'sam', category: 'media', title: 'Dune', mediaType: 'tv', year: 2021, assigneeId: null, status: 'pending', issue: false };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    prisma.request.create.mockImplementation(async (args: { data: Record<string, unknown> }) => ({ ...ROW, ...args.data }));
+    prisma.request.updateMany.mockResolvedValue({ count: 1 });
+    prisma.request.findFirstOrThrow.mockImplementation(async () => ({ ...MEDIA_ROW }));
+    prisma.user.findFirst.mockImplementation(async (args?: unknown) => {
+      const id = (args as { where: { id: string } }).where.id;
+      return named[id] ? { id, name: named[id] } : null;
+    });
+    modules.householdToday.mockResolvedValue('2026-12-02');
+  });
+
+  it('closed: refuses a new one with the head’s message, saving nothing', async () => {
+    modules.getRequestModules.mockResolvedValue(paused({ movie: { mode: 'closed', message: FULL, until: null } }));
+    await expect(movie()).rejects.toThrow(`Movie requests are closed for now: ${FULL}`);
+    expect(prisma.request.create).not.toHaveBeenCalled();
+  });
+
+  it('closed movies leave TV shows and problem reports open', async () => {
+    modules.getRequestModules.mockResolvedValue(paused({ movie: { mode: 'closed', message: FULL, until: null } }));
+    await movie({ mediaType: 'tv', title: 'Severance', year: 2022 });
+    await movie({ issue: true, details: 'No sound' });
+    expect(prisma.request.create).toHaveBeenCalledTimes(2);
+  });
+
+  it('warn: the request still goes in', async () => {
+    modules.getRequestModules.mockResolvedValue(paused({ movie: { mode: 'warn', message: FULL, until: null } }));
+    await movie();
+    expect(prisma.request.create).toHaveBeenCalled();
+  });
+
+  it('lifts by itself after its last day, in the household’s zone', async () => {
+    modules.getRequestModules.mockResolvedValue(paused({ maintenance: { mode: 'closed', message: 'Away', until: '2026-12-01' } }));
+    const ask = () => createRequest(H, SAM, { category: 'maintenance', title: 'Fix the faucet', assigneeId: 'tester' } as never);
+    await ask();
+    expect(prisma.request.create).toHaveBeenCalledTimes(1);
+    modules.householdToday.mockResolvedValue('2026-12-01');
+    await expect(ask()).rejects.toThrow('Maintenance requests are closed for now: Away');
+  });
+
+  it('pauses a whole other module under its own name', async () => {
+    modules.getRequestModules.mockResolvedValue({
+      ...paused({ purchase: { mode: 'closed', message: 'Saving up', until: null } }),
+      purchase: { ...DEFAULT_REQUEST_MODULES.purchase, enabled: true, label: 'Wish list' },
+    });
+    await expect(
+      createRequest(H, SAM, { category: 'purchase', title: 'LEGO', quantity: 1 } as never),
+    ).rejects.toThrow('Wish list requests are closed for now: Saving up');
+  });
+
+  it('editing: keeping its own kind is fine, moving it to a closed kind is not', async () => {
+    modules.getRequestModules.mockResolvedValue(
+      paused({ tv: { mode: 'closed', message: FULL, until: null }, movie: { mode: 'closed', message: FULL, until: null } }),
+    );
+    prisma.request.findFirst.mockResolvedValue({ ...MEDIA_ROW });
+    const edit = (mediaType: string) =>
+      updateRequest(H, 'sam', { id: ID, category: 'media', mediaType, title: 'Dune', year: 2021 } as never);
+    await expect(edit('tv')).resolves.toBeDefined();
+    expect(activity.logActivity).toHaveBeenCalledTimes(1);
+    await expect(edit('movie')).rejects.toThrow('Movie requests are closed for now');
+    expect(activity.logActivity).toHaveBeenCalledTimes(1);
   });
 });

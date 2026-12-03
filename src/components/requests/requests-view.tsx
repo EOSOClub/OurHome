@@ -37,7 +37,13 @@ import {
   type RequestCategory,
   type RequestStatus,
 } from '@/lib/enums';
-import { viewDecides, type RequestModuleView } from '@/lib/requestModules';
+import {
+  formatPauseUntil,
+  pauseTarget,
+  viewDecides,
+  type RequestModuleView,
+  type RequestPauseView,
+} from '@/lib/requestModules';
 import { ItemLink } from '@/components/shopping/shopping-item-row';
 import { LinkField } from '@/components/shopping/link-field';
 import { apiFetch } from '@/lib/api';
@@ -1573,6 +1579,29 @@ function DeclineDialog({
 }
 
 /**
+ * The head's pause on a kind of request, on the form: "warn" is a heads-up
+ * above the form, "closed" stands in for it.
+ */
+function PauseNotice({ pause, what }: { pause: RequestPauseView; what: string }) {
+  const closed = pause.mode === 'closed';
+  return (
+    <div
+      role="status"
+      className={cn(
+        'space-y-1 rounded-md border p-3 text-sm',
+        closed ? 'border-destructive/40 bg-destructive/10' : 'border-warning/40 bg-warning/10',
+      )}
+    >
+      <p className="font-medium">{closed ? `Not taking ${what} right now` : 'Before you ask'}</p>
+      <p className="whitespace-pre-wrap">{pause.message}</p>
+      {closed && pause.until ? (
+        <p className="text-xs text-muted-foreground">Until the end of {formatPauseUntil(pause.until)}.</p>
+      ) : null}
+    </div>
+  );
+}
+
+/**
  * Step-by-step request form: request type → (media: something new or a
  * problem → type of media → name and year, and for a problem where and what's
  * wrong) or (maintenance: what needs doing → who should do it) or (purchase:
@@ -1667,6 +1696,40 @@ export function RequestForm({
     ? [{ id: initial.category as RequestCategory, label: categoryModule?.label ?? REQUEST_CATEGORY_LABELS[initial.category as RequestCategory] ?? initial.category }]
     : askable;
 
+  // The head's pause on what's picked (Settings → Request types): a message
+  // to read, and with "closed" no form and no button. An edited request's own
+  // kind isn't affected; moving it to another kind of media is.
+  const initialTarget = initial ? pauseTarget(initial) : null;
+  const target = category === '' ? null : pauseTarget({ category, mediaType, issue });
+  // The server sends the pauses that applied when the page loaded; one whose
+  // last day has passed since (a page left open overnight) is dropped here.
+  const today = dateKey(new Date(), timeZone);
+  const livePauses = (m: RequestModuleView | undefined) =>
+    (m?.pauses ?? []).filter((p) => p.until === null || today <= p.until);
+  const pause =
+    target && target !== initialTarget ? (livePauses(categoryModule).find((p) => p.target === target) ?? null) : null;
+  const closed = pause?.mode === 'closed';
+  /** "(closed for now)" on a kind that's closed. Media never is as a whole: problem reports stay open. */
+  const categoryOptionLabel = (o: { id: RequestCategory; label: string }) =>
+    !initial && o.id !== 'media' && livePauses(modules.find((m) => m.id === o.id)).some((p) => p.mode === 'closed')
+      ? `${o.label} (closed for now)`
+      : o.label;
+  const mediaTypeClosed = (t: MediaType) =>
+    !issue && t !== initial?.mediaType && livePauses(mediaModule).some((p) => p.target === t && p.mode === 'closed');
+  const pauseNotice =
+    pause && target ? (
+      <PauseNotice
+        pause={pause}
+        what={
+          target === 'movie'
+            ? 'new movies'
+            : target === 'tv'
+              ? 'new TV shows'
+              : `new ${(categoryModule?.label ?? target).toLowerCase()} requests`
+        }
+      />
+    ) : null;
+
   const yearNum = Number(year);
   // A TV problem names a season unless it's with the whole show; the episode stays optional.
   const tvProblem = issue && mediaType === 'tv';
@@ -1709,6 +1772,8 @@ export function RequestForm({
       : 'Release year';
 
   function submit() {
+    // Closed: there's no form to send (the server would refuse it too).
+    if (closed) return;
     if (!(mediaReady || maintenanceReady || purchaseReady || permissionReady)) {
       setTried(true);
       return;
@@ -1824,13 +1889,15 @@ export function RequestForm({
           </option>
           {categoryOptions.map((m) => (
             <option key={m.id} value={m.id}>
-              {m.label}
+              {categoryOptionLabel(m)}
             </option>
           ))}
         </Select>
         {/* The head's note for this kind (Settings → Request types). */}
         <FieldNote id={errors.noteId('category')} error={errors.get('category') ?? mark('category')} hint={categoryModule?.note ?? undefined} />
       </div>
+
+      {category !== 'media' ? pauseNotice : null}
 
       {category === 'media' ? (
         <div className="space-y-1.5" data-field="issue">
@@ -1861,7 +1928,7 @@ export function RequestForm({
             </option>
             {offeredMediaTypes.map((t) => (
               <option key={t} value={t}>
-                {MEDIA_TYPE_LABELS[t]}
+                {mediaTypeClosed(t) ? `${MEDIA_TYPE_LABELS[t]} (closed for now)` : MEDIA_TYPE_LABELS[t]}
               </option>
             ))}
           </Select>
@@ -1869,7 +1936,9 @@ export function RequestForm({
         </div>
       ) : null}
 
-      {category === 'media' && mediaType !== '' ? (
+      {category === 'media' ? pauseNotice : null}
+
+      {category === 'media' && mediaType !== '' && !closed ? (
         <>
           <div className="space-y-1.5" data-field="title">
             <Label htmlFor={`${idPrefix}-title`}>Name</Label>
@@ -1982,7 +2051,7 @@ export function RequestForm({
         </>
       ) : null}
 
-      {category === 'maintenance' ? (
+      {category === 'maintenance' && !closed ? (
         <>
           <div className="space-y-1.5" data-field="title">
             <Label htmlFor={`${idPrefix}-title`}>What needs doing?</Label>
@@ -2040,7 +2109,7 @@ export function RequestForm({
         </>
       ) : null}
 
-      {category === 'purchase' ? (
+      {category === 'purchase' && !closed ? (
         <>
           <div className="space-y-1.5" data-field="title">
             <Label htmlFor={`${idPrefix}-title`}>What would you like?</Label>
@@ -2127,7 +2196,7 @@ export function RequestForm({
         </>
       ) : null}
 
-      {category === 'permission' ? (
+      {category === 'permission' && !closed ? (
         <>
           <div className="space-y-1.5" data-field="title">
             <Label htmlFor={`${idPrefix}-title`}>What would you like to do?</Label>
@@ -2193,12 +2262,12 @@ export function RequestForm({
             Cancel
           </Button>
         ) : null}
-        <Button type="submit" disabled={pending}>
+        <Button type="submit" disabled={pending || closed}>
           {pending ? <Loader2 className="animate-spin" /> : null}
           {submitLabel}
         </Button>
       </div>
-      {tried && !ready ? (
+      {tried && !ready && !closed ? (
         <p className="text-right text-sm text-destructive" role="alert">
           Fill in or fix the marked boxes above first.
         </p>

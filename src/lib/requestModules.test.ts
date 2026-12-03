@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_REQUEST_MODULES,
+  activePause,
   assigneeChoices,
+  pauseTarget,
   decidesRequest,
   enabledModules,
   handlesApproval,
@@ -25,11 +27,13 @@ const withChanges = (changes: {
   maintenance?: Partial<RequestModuleSettings['maintenance']>;
   purchase?: Partial<RequestModuleSettings['purchase']>;
   permission?: Partial<RequestModuleSettings['permission']>;
+  pauses?: Partial<RequestModuleSettings['pauses']>;
 }): RequestModuleSettings => ({
   media: { ...DEFAULT_REQUEST_MODULES.media, ...changes.media },
   maintenance: { ...DEFAULT_REQUEST_MODULES.maintenance, ...changes.maintenance },
   purchase: { ...DEFAULT_REQUEST_MODULES.purchase, ...changes.purchase },
   permission: { ...DEFAULT_REQUEST_MODULES.permission, ...changes.permission },
+  pauses: { ...DEFAULT_REQUEST_MODULES.pauses, ...changes.pauses },
 });
 
 const approve = (handlerIds: string[], bySupervisors = false) => ({ handlerIds, allowDecline: false, bySupervisors });
@@ -61,6 +65,27 @@ describe('parseRequestModules', () => {
     }
     expect(s.purchase.askRoles).toEqual(['head', 'manager', 'adult', 'teen', 'child', 'guest']);
     expect(s.permission.askRoles).toEqual(['teen', 'child']);
+  });
+
+  it('nothing is paused to start with; a pause that is no longer valid is open, the rest stay', () => {
+    expect(Object.values(parseRequestModules(null).pauses).every((p) => p === null)).toBe(true);
+    const s = parseRequestModules(
+      JSON.stringify({
+        pauses: {
+          movie: { mode: 'closed', message: 'Storage is full', until: null },
+          tv: { mode: 'shout', message: 'x', until: null },
+          maintenance: { mode: 'warn', message: '', until: null },
+          purchase: { mode: 'warn', message: 'Saving up', until: '2026-12-24' },
+        },
+      }),
+    );
+    expect(s.pauses).toEqual({
+      movie: { mode: 'closed', message: 'Storage is full', until: null },
+      tv: null,
+      maintenance: null,
+      purchase: { mode: 'warn', message: 'Saving up', until: '2026-12-24' },
+      permission: null,
+    });
   });
 
   it('a household saved before purchase and permission keeps its settings and gets their defaults', () => {
@@ -154,6 +179,23 @@ describe('requestModulesSchema', () => {
     expect(out.permission).toBeUndefined();
   });
 
+  it('pauses: optional (older apps send none), need a message, and a date or nothing as the last day', () => {
+    const input = valid();
+    expect(requestModulesSchema.parse({ media: input.media, maintenance: input.maintenance }).pauses).toBeUndefined();
+    const withPause = (pause: unknown) =>
+      requestModulesSchema.safeParse({ ...input, pauses: { ...input.pauses, tv: pause } });
+    expect(withPause({ mode: 'closed', message: '  Storage is full ', until: '2026-12-10' }).data?.pauses?.tv).toEqual({
+      mode: 'closed',
+      message: 'Storage is full',
+      until: '2026-12-10',
+    });
+    expect(withPause({ mode: 'closed', message: '   ', until: null }).success).toBe(false);
+    expect(withPause({ mode: 'closed', message: 'Full', until: 'next week' }).success).toBe(false);
+    expect(withPause({ mode: 'closed', message: 'Full', until: '2026-02-30' }).success).toBe(false);
+    expect(withPause({ mode: 'closed', message: 'Full', until: '2028-02-29' }).success).toBe(true);
+    expect(withPause({ mode: 'reject', message: 'Full', until: null }).success).toBe(false);
+  });
+
   it('media can’t be decided by supervisors; purchase and permission can’t turn declining off', () => {
     const media = valid();
     media.media.bySupervisors = true;
@@ -198,6 +240,23 @@ describe('rules', () => {
     // Off: supervisors don't matter.
     expect(decidesRequest(approve([], false), MOM, false, members, [MOM])).toBe(false);
     expect(decidesRequest(approve([], false), DAD, true, members, [MOM])).toBe(true);
+  });
+
+  it('pauseTarget: a new movie or show by its kind, a problem report never, other kinds by module', () => {
+    expect(pauseTarget({ category: 'media', mediaType: 'movie', issue: false })).toBe('movie');
+    expect(pauseTarget({ category: 'media', mediaType: 'tv' })).toBe('tv');
+    expect(pauseTarget({ category: 'media', mediaType: 'tv', issue: true })).toBeNull();
+    expect(pauseTarget({ category: 'media', mediaType: null })).toBeNull();
+    expect(pauseTarget({ category: 'maintenance' })).toBe('maintenance');
+    expect(pauseTarget({ category: 'gardening' })).toBeNull();
+  });
+
+  it('activePause: through its last day, then gone', () => {
+    const s = withChanges({ pauses: { tv: { mode: 'closed', message: 'Full', until: '2026-12-10' } } });
+    expect(activePause(s, 'tv', '2026-12-10')?.mode).toBe('closed');
+    expect(activePause(s, 'tv', '2026-12-11')).toBeNull();
+    expect(activePause(s, 'movie', '2026-12-01')).toBeNull();
+    expect(activePause(s, null, '2026-12-01')).toBeNull();
   });
 
   it('assigneeChoices: chosen people still here, else everyone; the requester too when they may be asked (owner, 2026-11-08)', () => {
@@ -259,6 +318,25 @@ describe('moduleViews', () => {
     expect(moduleViews(off, { id: KID, role: 'child' }, { create: true, approve: false }, members)[1].allowDecline).toBe(false);
     const on = withChanges({ maintenance: { allowDecline: true } });
     expect(moduleViews(on, { id: KID, role: 'child' }, { create: true, approve: false }, members)[1].allowDecline).toBe(true);
+  });
+
+  it('sends the pauses that apply today: media per offered kind, other modules on themselves', () => {
+    const closed = { mode: 'closed' as const, message: 'Storage is full', until: null };
+    const s = withChanges({
+      media: { mediaTypes: ['tv'] },
+      pauses: {
+        // Movies aren't offered, so its pause isn't sent.
+        movie: closed,
+        tv: { mode: 'warn', message: 'Slow to add', until: '2026-12-10' },
+        maintenance: { mode: 'closed', message: 'Away', until: '2026-12-01' },
+      },
+    });
+    const views = moduleViews(s, { id: KID, role: 'child' }, { create: true, approve: false }, members, { today: '2026-12-02' });
+    expect(views[0].pauses).toEqual([{ target: 'tv', mode: 'warn', message: 'Slow to add', until: '2026-12-10' }]);
+    // Its last day has passed.
+    expect(views[1].pauses).toEqual([]);
+    const earlier = moduleViews(s, { id: KID, role: 'child' }, { create: true, approve: false }, members, { today: '2026-12-01' });
+    expect(earlier[1].pauses).toEqual([{ target: 'maintenance', mode: 'closed', message: 'Away', until: '2026-12-01' }]);
   });
 
   describe('purchase and permission', () => {
